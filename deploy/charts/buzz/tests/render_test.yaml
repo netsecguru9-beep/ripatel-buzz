@@ -36,6 +36,11 @@ tests:
             name: BUZZ_HUDDLE_AUDIO_AVAILABLE
             value: "true"
         template: templates/deployment.yaml
+      # Empty image.tag falls back to Chart.appVersion — must be post-auto-migrate (#2473).
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: ghcr.io/block/buzz:main
+        template: templates/deployment.yaml
       # Security default: media GET/HEAD reads must be auth-gated out of the
       # box. A private attachment must never be publicly readable by URL/hash
       # in an unmodified render. If this assertion fails, someone flipped the
