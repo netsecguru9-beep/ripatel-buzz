@@ -338,7 +338,9 @@ const overrides = new Map([
   // absent, so AdapterMissing replaces the misleading NotInstalled. Includes
   // the deliberate-divergence doc comments; net after the inline preset
   // entries.push block collapsed into the helper.
-  ["src-tauri/src/managed_agents/discovery.rs", 1835],
+  // +12 (1835 -> 1847): probe_auth_status consults the native_credentials_probe
+  // seam first so WSL windows stop flashing during agent discovery on Windows.
+  ["src-tauri/src/managed_agents/discovery.rs", 1847],
   // BYOH — save_custom_harness_to_dir (backup-swap atomic write) + save_and_warm /
   // delete_and_warm (persist-mutex serialization for concurrent-safe registry
   // refresh, B-6). Also: id/collision/load/registry tests (from the file base) +
