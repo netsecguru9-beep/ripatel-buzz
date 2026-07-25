@@ -2,7 +2,10 @@ import * as React from "react";
 import { Check, Eye, EyeOff, KeyRound } from "lucide-react";
 
 import { cn } from "@/shared/lib/cn";
-import { nsecToNpub } from "@/shared/lib/nostrUtils";
+import {
+  normalizePrivateKeyToNsec,
+  nsecToNpub,
+} from "@/shared/lib/nostrUtils";
 import { Button } from "@/shared/ui/button";
 import { Card } from "@/shared/ui/card";
 import { Input } from "@/shared/ui/input";
@@ -108,9 +111,10 @@ export function NostrKeyImportForm({
       return;
     }
 
-    if (!previewNpub) {
+    const normalizedNsec = normalizePrivateKeyToNsec(trimmedInput);
+    if (!previewNpub || !normalizedNsec) {
       setImportError(
-        "That doesn't look like a valid nsec. Paste an nsec1 key.",
+        "That doesn't look like a valid key. Paste an nsec1… or 64-char hex secret.",
       );
       return;
     }
@@ -119,7 +123,7 @@ export function NostrKeyImportForm({
     setImportError(null);
 
     try {
-      await onImport(trimmedInput);
+      await onImport(normalizedNsec);
     } catch (error) {
       setImportError(
         error instanceof Error ? error.message : "Couldn't import this key.",
@@ -344,7 +348,7 @@ export function NostrKeyImportForm({
 
         {showInvalidHint && !errorMessage ? (
           <p className="text-sm text-muted-foreground">
-            Waiting for a valid nsec1 key
+            Waiting for a valid nsec1… or hex key
           </p>
         ) : null}
 
