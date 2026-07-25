@@ -2,10 +2,7 @@ import * as React from "react";
 import { Check, Eye, EyeOff, KeyRound } from "lucide-react";
 
 import { cn } from "@/shared/lib/cn";
-import {
-  normalizePrivateKeyToNsec,
-  nsecToNpub,
-} from "@/shared/lib/nostrUtils";
+import { normalizePrivateKeyToNsec, nsecToNpub } from "@/shared/lib/nostrUtils";
 import { Button } from "@/shared/ui/button";
 import { Card } from "@/shared/ui/card";
 import { Input } from "@/shared/ui/input";
