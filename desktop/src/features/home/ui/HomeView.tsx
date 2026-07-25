@@ -921,7 +921,8 @@ export function HomeView({
                         emoji,
                         eventId: message.id,
                         remove,
-                        targetPubkey: message.pubkey,
+                        // NIP-25 `p` tag is the reacted-to event's signer.
+                        targetPubkey: message.signerPubkey,
                       });
                       await threadContext.refreshReactions();
                       await channelMessagesQuery.refetch();
