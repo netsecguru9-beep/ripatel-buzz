@@ -88,11 +88,11 @@ test("resolved targets retry only for a changed repository tree", () => {
   );
 });
 
-test("repository target resolution is re-armed when the snapshot file set changes", () => {
+test("repository target resolution is re-armed when snapshot contents change", () => {
   const targetKey = "main\0GUIDES/RUNBOOK.md";
   assert.notEqual(
-    repositoryTargetResultKey(targetKey, "README.md"),
-    repositoryTargetResultKey(targetKey, "README.md\0GUIDES/RUNBOOK.md"),
+    repositoryTargetResultKey(targetKey, "commit-a\0README.md"),
+    repositoryTargetResultKey(targetKey, "commit-b\0README.md"),
   );
 });
 

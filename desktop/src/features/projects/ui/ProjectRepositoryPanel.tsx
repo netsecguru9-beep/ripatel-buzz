@@ -708,8 +708,9 @@ export function RepositoryFilesPanel({
 
   const targetAttemptRef = React.useRef<RepositoryTargetAttempt | null>(null);
   const targetKey = targetPath ? `${targetRef ?? ""}\u0000${targetPath}` : null;
+  const targetSnapshotKey = `${latestCommit?.hash ?? ""}\u0000${filesKey}`;
   const targetResolutionKey = targetKey
-    ? repositoryTargetResultKey(targetKey, filesKey)
+    ? repositoryTargetResultKey(targetKey, targetSnapshotKey)
     : null;
   React.useEffect(() => {
     if (!targetResolutionKey) {
