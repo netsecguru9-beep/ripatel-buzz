@@ -1422,6 +1422,9 @@ fn discover_acp_runtime_phase1(runtime: &'static KnownAcpRuntime) -> PartialEntr
             source: HarnessSource::Builtin,
             // Builtin entries have no user-editable env; definition_env is empty.
             definition_env: Default::default(),
+            supports_acp_native_config: runtime.supports_acp_native_config,
+            supports_acp_model_switching: runtime.supports_acp_model_switching,
+            mcp_hooks: runtime.mcp_hooks,
         },
     }
 }
@@ -1534,6 +1537,9 @@ fn preset_catalog_entry(
         source: HarnessSource::Preset,
         // Preset entries have static, non-editable env; definition_env is empty.
         definition_env: Default::default(),
+        supports_acp_native_config: false,
+        supports_acp_model_switching: false,
+        mcp_hooks: false,
     }
 }
 
@@ -1801,6 +1807,9 @@ pub fn discover_acp_runtimes_from(
                 // Carry definition env into the catalog so the edit form can
                 // read it back — prevents silently erasing env on save.
                 definition_env: def.env.clone(),
+                supports_acp_native_config: false,
+                supports_acp_model_switching: false,
+                mcp_hooks: false,
             });
         }
     }
@@ -1855,5 +1864,7 @@ pub fn managed_agent_avatar_url(command: &str) -> Option<String> {
     Some(runtime.avatar_url.to_string())
 }
 
+#[cfg(test)]
+mod capability_manifest_tests;
 #[cfg(test)]
 mod tests;

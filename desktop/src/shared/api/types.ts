@@ -562,6 +562,12 @@ export type AcpRuntimeCatalogEntry = {
    * for `builtin` and `preset` entries.
    */
   definitionEnv?: Record<string, string>;
+  /** Buzz-owned static fact from KnownAcpRuntime; null when an older backend did not report it. */
+  supportsAcpNativeConfig: boolean | null;
+  /** Buzz-owned static fact from KnownAcpRuntime; null when an older backend did not report it. */
+  supportsAcpModelSwitching: boolean | null;
+  /** Buzz-owned static fact from KnownAcpRuntime; null when an older backend did not report it. */
+  mcpHooks: boolean | null;
 };
 
 /** An AcpRuntimeCatalogEntry that is confirmed available — command and binaryPath are non-null. */

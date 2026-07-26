@@ -200,6 +200,9 @@ export type RawAcpRuntimeCatalogEntry = {
    * Omitted/absent for builtin and preset — skipped in Rust serialization when empty.
    */
   definition_env?: Record<string, string>;
+  supports_acp_native_config?: boolean;
+  supports_acp_model_switching?: boolean;
+  mcp_hooks?: boolean;
 };
 
 export type RawInstallStepResult = {
@@ -769,6 +772,9 @@ export function fromRawAcpRuntimeCatalogEntry(
     // Map definition_env (snake_case from Rust) to definitionEnv (camelCase).
     // Absent when empty (Rust serialization skips empty BTreeMap) — default to {}.
     definitionEnv: entry.definition_env ?? {},
+    supportsAcpNativeConfig: entry.supports_acp_native_config ?? null,
+    supportsAcpModelSwitching: entry.supports_acp_model_switching ?? null,
+    mcpHooks: entry.mcp_hooks ?? null,
   };
 }
 

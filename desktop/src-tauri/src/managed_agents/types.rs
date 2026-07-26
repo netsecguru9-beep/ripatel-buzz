@@ -672,6 +672,12 @@ pub struct AcpRuntimeCatalogEntry {
     /// Skipped in serialization when empty to keep the catalog payload compact.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub definition_env: BTreeMap<String, String>,
+    /// Buzz-owned static fact: this runtime exposes native ACP config read/write.
+    pub supports_acp_native_config: bool,
+    /// Buzz-owned static fact: this runtime handles ACP model switching natively.
+    pub supports_acp_model_switching: bool,
+    /// Buzz-owned static fact: this runtime receives Buzz MCP lifecycle hooks.
+    pub mcp_hooks: bool,
 }
 
 /// Result of a single install step (CLI or adapter).
