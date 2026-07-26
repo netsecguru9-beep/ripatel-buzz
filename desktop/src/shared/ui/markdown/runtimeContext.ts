@@ -16,6 +16,7 @@ const INERT_MARKDOWN_RUNTIME: MarkdownRuntime = {
   channels: [],
   onOpenChannel: () => {},
   onOpenMessageLink: () => {},
+  onOpenRepoFileLink: () => {},
 };
 
 export const MarkdownRuntimeContext = React.createContext<MarkdownRuntime>(

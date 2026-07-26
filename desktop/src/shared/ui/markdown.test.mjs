@@ -531,17 +531,10 @@ test("rehypeImageGallery: leaves a single trailing image in the text flow", () =
 
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import ReactMarkdown from "react-markdown";
 
-import { isMessageLink } from "../../features/messages/lib/messageLink.ts";
+import { messageLinkUrlTransform } from "./markdown/utils.ts";
 import remarkSpoilers from "../lib/remarkSpoilers.ts";
-
-function messageLinkUrlTransform(value, key) {
-  if (key === "href" && isMessageLink(value)) {
-    return value;
-  }
-  return defaultUrlTransform(value);
-}
 
 function renderMarkdown(content) {
   return renderToStaticMarkup(
@@ -571,6 +564,13 @@ test("messageLinkUrlTransform: preserves buzz://message href with thread", () =>
     "[link](buzz://message?channel=c1&id=m1&thread=t1)",
   );
   assert.match(html, /href="buzz:\/\/message\?[^"]*thread=t1"/);
+});
+
+test("messageLinkUrlTransform: preserves buzz://repo href", () => {
+  const html = renderMarkdown(
+    "[plan](buzz://repo?owner=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa&repo=buzz&ref=main&path=PLANS%2FPLAN.md)",
+  );
+  assert.match(html, /href="buzz:\/\/repo\?[^"]*path=PLANS%2FPLAN\.md"/);
 });
 
 test("messageLinkUrlTransform: still strips javascript: scheme", () => {

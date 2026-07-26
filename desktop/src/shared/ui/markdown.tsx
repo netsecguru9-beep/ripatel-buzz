@@ -19,6 +19,12 @@ import {
   resolveMessageLinkRenderTarget,
   type ParsedMessageLink,
 } from "@/features/messages/lib/messageLink";
+import {
+  isRepoFileLink,
+  parseRepoFileLink,
+  repoFileLinkNavigation,
+  type ParsedRepoFileLink,
+} from "@/features/projects/lib/repoFileLink";
 import { UserProfilePopover } from "@/features/profile/ui/UserProfilePopover";
 import { invokeTauri } from "@/shared/api/tauri";
 import { useChannelNavigation } from "@/shared/context/ChannelNavigationContext";
@@ -1287,12 +1293,14 @@ function ExternalLinkAnchor({
   href,
   isLinearLink,
   label,
+  onOpen,
 }: {
   anchorProps: React.ComponentPropsWithoutRef<"a">;
   children: React.ReactNode;
   href: string | undefined;
   isLinearLink: boolean;
   label: string;
+  onOpen?: () => void;
 }) {
   const [menu, setMenu] = React.useState<MediaContextMenuPosition | null>(null);
   const closeMenu = React.useCallback(() => setMenu(null), []);
@@ -1306,13 +1314,21 @@ function ExternalLinkAnchor({
         isLinearLink ? "linear-link" : "text-primary hover:text-primary/80",
       )}
       href={href}
+      onClick={
+        onOpen
+          ? (event) => {
+              event.preventDefault();
+              onOpen();
+            }
+          : undefined
+      }
       onContextMenuCapture={(event) => {
         if (!href) return;
         event.preventDefault();
         setMenu({ x: event.clientX, y: event.clientY });
       }}
-      rel="noreferrer"
-      target="_blank"
+      rel={onOpen ? undefined : "noreferrer"}
+      target={onOpen ? undefined : "_blank"}
     >
       {children}
     </a>
@@ -1331,6 +1347,10 @@ function ExternalLinkAnchor({
               label: "Open link",
               onSelect: () => {
                 closeMenu();
+                if (onOpen) {
+                  onOpen();
+                  return;
+                }
                 void openUrl(href).catch(() => {
                   toast.error("Failed to open link");
                 });
@@ -1367,6 +1387,7 @@ function createMarkdownComponents(
       channels,
       imetaByUrl,
       onOpenMessageLink,
+      onOpenRepoFileLink,
       onImportSnapshotFromUrl,
       snapshotSharedBy,
     } = useMarkdownRuntime();
@@ -1463,6 +1484,24 @@ function createMarkdownComponents(
       }
       // Malformed message deep link — fall through to the default
       // anchor (renders as a normal external link).
+    }
+
+    if (href && isRepoFileLink(href)) {
+      const parsed = parseRepoFileLink(href);
+      return (
+        <ExternalLinkAnchor
+          anchorProps={props}
+          href={href}
+          isLinearLink={false}
+          label={label}
+          onOpen={() => {
+            if (parsed.ok) onOpenRepoFileLink(parsed.value);
+            else toast.error("This repository link is invalid.");
+          }}
+        >
+          {children}
+        </ExternalLinkAnchor>
+      );
     }
 
     const supportedLinkPreview = href ? parseSupportedLinkPreview(href) : null;
@@ -1799,7 +1838,7 @@ function createMarkdownComponents(
  * four instances ever exist. Module-stable maps mean cached markdown element
  * trees (see ./markdown/nodeCache.ts) never embed per-mount closures.
  */
-const MARKDOWN_COMPONENT_SCHEMA_VERSION = "4";
+const MARKDOWN_COMPONENT_SCHEMA_VERSION = "5";
 const markdownComponentsByVariant = new Map<string, MarkdownComponentSet>();
 
 type MarkdownComponentSet = { components: Components; variant: string };
@@ -1845,7 +1884,7 @@ function MarkdownInner({
 }: MarkdownProps) {
   const { channels: rawChannels } = useChannelNavigation();
   const channels = useStableArray(rawChannels);
-  const { goChannel, goAgents } = useAppNavigation();
+  const { goChannel, goAgents, goProject } = useAppNavigation();
   const onOpenChannel = React.useCallback(
     (channelId: string) => {
       void goChannel(channelId);
@@ -1868,6 +1907,13 @@ function MarkdownInner({
     },
     [goChannel],
   );
+  const onOpenRepoFileLink = React.useCallback(
+    (link: ParsedRepoFileLink) => {
+      const target = repoFileLinkNavigation(link);
+      void goProject(target.projectId, target);
+    },
+    [goProject],
+  );
   const linkPreviews = React.useMemo(
     () => (interactive ? extractSupportedLinkPreviews(content) : []),
     [content, interactive],
@@ -1884,6 +1930,7 @@ function MarkdownInner({
       mentionPubkeysByName,
       onOpenChannel,
       onOpenMessageLink,
+      onOpenRepoFileLink,
       snapshotSharedBy,
       onImportSnapshotFromUrl: (
         fileBytes: number[],
@@ -1901,6 +1948,7 @@ function MarkdownInner({
       mentionPubkeysByName,
       onOpenChannel,
       onOpenMessageLink,
+      onOpenRepoFileLink,
       snapshotSharedBy,
       goAgents,
     ],

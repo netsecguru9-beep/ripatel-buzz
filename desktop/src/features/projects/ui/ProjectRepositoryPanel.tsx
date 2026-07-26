@@ -16,16 +16,26 @@ import {
   FileType,
   FileVideo,
   FolderGit2,
+  GitBranch,
+  GitCommit,
   Package,
   Settings,
   Terminal,
 } from "lucide-react";
 import * as React from "react";
+import { toast } from "sonner";
 
 import type {
   ProjectRepoFile,
   ProjectRepoSnapshot,
 } from "@/features/projects/hooks";
+import {
+  type RepositoryTargetAttempt,
+  repositoryRootToastAction,
+  repositoryTargetResultKey,
+  resolveRepositoryDeepLinkTarget,
+  shouldResolveRepositoryTarget,
+} from "@/features/projects/lib/repositoryDeepLinkTarget";
 import { relativeTime } from "@/features/projects/lib/projectsViewHelpers";
 import { useUserSearchQuery } from "@/features/profile/hooks";
 import type { UserProfileLookup } from "@/features/profile/lib/identity";
@@ -606,6 +616,21 @@ function FileContentPanel({
   );
 }
 
+function RepositoryTargetRef({ value }: { value: string }) {
+  const isCommit = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(value);
+  const Icon = isCommit ? GitCommit : GitBranch;
+  const label = isCommit ? value.slice(0, 7) : value;
+  return (
+    <span
+      className="flex h-7 min-w-0 max-w-64 items-center gap-1.5 rounded-md border border-input bg-background px-3 font-mono text-sm font-medium"
+      title={value}
+    >
+      <Icon className="h-4 w-4 shrink-0 text-muted-foreground" />
+      <span className="truncate">{label}</span>
+    </span>
+  );
+}
+
 export function RepositoryFilesPanel({
   files,
   snapshot,
@@ -614,6 +639,9 @@ export function RepositoryFilesPanel({
   profiles,
   fallbackAuthorPubkey,
   sourceControls,
+  targetPath,
+  targetRef,
+  onOpenRepositoryRoot,
 }: {
   files: ProjectRepoFile[];
   snapshot: ProjectRepoSnapshot | null | undefined;
@@ -623,6 +651,9 @@ export function RepositoryFilesPanel({
   fallbackAuthorPubkey?: string;
   /** Branch picker + remote/local toggle rendered in the panel header. */
   sourceControls?: RepoSourceHeaderControls;
+  targetPath?: string;
+  targetRef?: string;
+  onOpenRepositoryRoot: () => void;
 }) {
   const [currentPath, setCurrentPath] = React.useState("");
   const [selectedFile, setSelectedFile] =
@@ -675,6 +706,61 @@ export function RepositoryFilesPanel({
     setSelectedFile(null);
   }, [filesKey]);
 
+  const targetAttemptRef = React.useRef<RepositoryTargetAttempt | null>(null);
+  const targetKey = targetPath ? `${targetRef ?? ""}\u0000${targetPath}` : null;
+  const targetResolutionKey = targetKey
+    ? repositoryTargetResultKey(targetKey, filesKey)
+    : null;
+  React.useEffect(() => {
+    if (!targetResolutionKey) {
+      targetAttemptRef.current = null;
+      return;
+    }
+    if (
+      !shouldResolveRepositoryTarget({
+        attempt: targetAttemptRef.current,
+        hasError: Boolean(error),
+        isLoading,
+        resolutionKey: targetResolutionKey,
+      })
+    ) {
+      return;
+    }
+    setCurrentPath("");
+    setSelectedFile(null);
+    if (error) {
+      targetAttemptRef.current = { key: targetResolutionKey, outcome: "error" };
+      toast.error("Could not open repository link.", {
+        action: repositoryRootToastAction(onOpenRepositoryRoot),
+        description: "The requested repository ref is unavailable.",
+      });
+      return;
+    }
+    targetAttemptRef.current = {
+      key: targetResolutionKey,
+      outcome: "resolved",
+    };
+    const target = resolveRepositoryDeepLinkTarget(files, targetPath ?? "");
+    if (target.kind === "file") {
+      setCurrentPath(target.parentPath);
+      setSelectedFile(target.file);
+    } else if (target.kind === "directory") {
+      setCurrentPath(target.path);
+    } else {
+      toast.error("Repository path not found.", {
+        action: repositoryRootToastAction(onOpenRepositoryRoot),
+        description: targetPath,
+      });
+    }
+  }, [
+    error,
+    files,
+    isLoading,
+    onOpenRepositoryRoot,
+    targetPath,
+    targetResolutionKey,
+  ]);
+
   // Loading/error/empty states keep the header controls visible — the
   // remote/local toggle must stay reachable when one source fails to load.
   const stateMessage = isLoading
@@ -685,7 +771,7 @@ export function RepositoryFilesPanel({
         ? "No files have been pushed yet."
         : null;
   if (stateMessage) {
-    if (!sourceControls) {
+    if (!sourceControls && !targetRef) {
       return (
         <div className="rounded-xl border border-border/60 bg-card p-4 text-sm text-muted-foreground">
           {stateMessage}
@@ -695,25 +781,31 @@ export function RepositoryFilesPanel({
     return (
       <div className="overflow-hidden rounded-xl border border-border/60 bg-card">
         <div className="flex min-h-14 min-w-0 items-center gap-1 border-border/50 border-b px-3 py-3">
-          <RepoSourceDropdown controls={sourceControls} />
-          <RepositoryBranchDropdown
-            branch={sourceControls.branch}
-            branchOptions={sourceControls.branchOptions}
-            compact
-            createBranchDisabled={sourceControls.createBranchDisabled}
-            createBranchTitle={sourceControls.createBranchTitle}
-            deleteBranchDisabled={sourceControls.deleteBranchDisabled}
-            deleteBranchTitle={sourceControls.deleteBranchTitle}
-            onBranchChange={sourceControls.onBranchChange}
-            onCreateBranch={sourceControls.onCreateBranch}
-            onDeleteBranch={sourceControls.onDeleteBranch}
-            onTagChange={sourceControls.onTagChange}
-            selectedTag={sourceControls.selectedTag}
-            tagOptions={sourceControls.tagOptions}
-          />
-          <div className="ml-auto flex shrink-0 items-center">
-            <RepoSyncActionButton controls={sourceControls} />
-          </div>
+          {targetRef ? (
+            <RepositoryTargetRef value={targetRef} />
+          ) : sourceControls ? (
+            <>
+              <RepoSourceDropdown controls={sourceControls} />
+              <RepositoryBranchDropdown
+                branch={sourceControls.branch}
+                branchOptions={sourceControls.branchOptions}
+                compact
+                createBranchDisabled={sourceControls.createBranchDisabled}
+                createBranchTitle={sourceControls.createBranchTitle}
+                deleteBranchDisabled={sourceControls.deleteBranchDisabled}
+                deleteBranchTitle={sourceControls.deleteBranchTitle}
+                onBranchChange={sourceControls.onBranchChange}
+                onCreateBranch={sourceControls.onCreateBranch}
+                onDeleteBranch={sourceControls.onDeleteBranch}
+                onTagChange={sourceControls.onTagChange}
+                selectedTag={sourceControls.selectedTag}
+                tagOptions={sourceControls.tagOptions}
+              />
+              <div className="ml-auto flex shrink-0 items-center">
+                <RepoSyncActionButton controls={sourceControls} />
+              </div>
+            </>
+          ) : null}
         </div>
         <div className="p-4 text-sm text-muted-foreground">{stateMessage}</div>
       </div>
@@ -735,7 +827,9 @@ export function RepositoryFilesPanel({
   return (
     <div className="overflow-hidden rounded-xl border border-border/60 bg-card">
       <div className="flex min-h-14 min-w-0 items-center gap-1 border-border/50 border-b px-3 py-3">
-        {sourceControls ? (
+        {targetRef ? (
+          <RepositoryTargetRef value={targetRef} />
+        ) : sourceControls ? (
           <>
             <RepoSourceDropdown controls={sourceControls} />
             <RepositoryBranchDropdown
@@ -759,7 +853,7 @@ export function RepositoryFilesPanel({
             Files
           </BreadcrumbButton>
         )}
-        {sourceControls && pathSegments.length > 0 ? (
+        {(sourceControls || targetRef) && pathSegments.length > 0 ? (
           <>
             <ChevronRight className="h-3.5 w-3.5 shrink-0 text-muted-foreground/60" />
             <BreadcrumbButton onClick={() => setCurrentPath("")}>
@@ -778,7 +872,7 @@ export function RepositoryFilesPanel({
             </React.Fragment>
           );
         })}
-        {sourceControls ? (
+        {sourceControls && !targetRef ? (
           <div className="ml-auto flex shrink-0 items-center">
             <RepoSyncActionButton controls={sourceControls} />
           </div>

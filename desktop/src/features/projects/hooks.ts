@@ -10,7 +10,6 @@ import {
   getProjectLocalRepoDiff,
   getProjectRepoDiff,
   getProjectLocalRepoSnapshot,
-  getProjectRepoSnapshot,
   listProjectLocalRepositories,
 } from "@/shared/api/projectGit";
 import {
@@ -40,6 +39,7 @@ import type {
 } from "@/shared/api/types";
 import { summarizeProjectActivityEvents } from "./projectActivity.mjs";
 import { resolveProjectDefaultBranch } from "./lib/projectBranches";
+import { fetchProjectRepoSnapshot } from "./lib/projectRepoSnapshotTarget";
 import { effectiveCloneUrls } from "./lib/projectCloneUrl";
 import type { ProjectIssue } from "./projectIssues.mjs";
 import { projectIssueEventsToIssues } from "./projectIssues.mjs";
@@ -564,28 +564,6 @@ async function createProjectIssueComment({
   );
 }
 
-async function fetchProjectRepoSnapshot(
-  project: Project,
-  branchName?: string | null,
-  pullRequest?: ProjectPullRequest | null,
-  tag?: { name: string; commit: string } | null,
-): Promise<ProjectRepoSnapshot | null> {
-  const cloneUrl = pullRequest?.cloneUrls[0] ?? project.cloneUrls[0];
-  if (!cloneUrl) return null;
-
-  return getProjectRepoSnapshot({
-    cloneUrl,
-    defaultBranch: branchName ?? project.defaultBranch,
-    baseBranch: project.defaultBranch,
-    targetCommit: tag?.commit ?? pullRequest?.commit ?? null,
-    targetRef: tag
-      ? `refs/tags/${tag.name}`
-      : pullRequest
-        ? `refs/nostr/${pullRequest.id}`
-        : null,
-  });
-}
-
 async function fetchProjectRepoDiff(
   project: Project,
   branchName?: string | null,
@@ -718,6 +696,7 @@ export function useProjectRepoSnapshotQuery(
   branchName?: string | null,
   pullRequest?: ProjectPullRequest | null,
   tag?: { name: string; commit: string } | null,
+  repositoryTarget?: { ref: string; path: string } | null,
 ) {
   const selectedBranch = branchName ?? project?.defaultBranch ?? null;
 
@@ -732,6 +711,9 @@ export function useProjectRepoSnapshotQuery(
       pullRequest?.commit ?? "none",
       tag?.name ?? "no-tag",
       tag?.commit ?? "no-tag-commit",
+      repositoryTarget
+        ? `${repositoryTarget.ref} ${repositoryTarget.path}`
+        : "no-repository-target",
     ],
     queryFn: () => {
       if (!project) throw new Error("No project selected.");
@@ -740,6 +722,7 @@ export function useProjectRepoSnapshotQuery(
         selectedBranch,
         pullRequest,
         tag,
+        repositoryTarget,
       );
     },
     staleTime: 30_000,

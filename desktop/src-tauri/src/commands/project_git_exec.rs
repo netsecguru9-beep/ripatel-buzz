@@ -240,7 +240,7 @@ pub(crate) fn clean_branch(value: Option<String>) -> Option<String> {
 
 pub(crate) fn clean_target_ref(value: Option<String>) -> Option<String> {
     let value = value?.trim().to_string();
-    for prefix in ["refs/tags/", "refs/nostr/"] {
+    for prefix in ["refs/heads/", "refs/tags/", "refs/nostr/"] {
         if let Some(name) = value.strip_prefix(prefix) {
             let clean_name = clean_branch(Some(name.to_string()))?;
             return (clean_name == name).then_some(format!("{prefix}{clean_name}"));
@@ -375,7 +375,11 @@ mod tests {
     }
 
     #[test]
-    fn clean_target_ref_accepts_only_tags_and_pull_request_refs() {
+    fn clean_target_ref_accepts_heads_tags_and_pull_request_refs() {
+        assert_eq!(
+            clean_target_ref(Some("refs/heads/feature/x-1".into())),
+            Some("refs/heads/feature/x-1".to_string())
+        );
         assert_eq!(
             clean_target_ref(Some("refs/tags/v1.0.0".into())),
             Some("refs/tags/v1.0.0".to_string())
@@ -384,7 +388,7 @@ mod tests {
             clean_target_ref(Some("refs/nostr/abc123".into())),
             Some("refs/nostr/abc123".to_string())
         );
-        assert_eq!(clean_target_ref(Some("refs/heads/main".into())), None);
+        assert_eq!(clean_target_ref(Some("refs/heads/../main".into())), None);
         assert_eq!(clean_target_ref(Some("refs/tags/../main".into())), None);
     }
 

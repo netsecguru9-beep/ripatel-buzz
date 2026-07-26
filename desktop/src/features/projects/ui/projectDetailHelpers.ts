@@ -1,6 +1,13 @@
 import type { Project, ProjectRepoSnapshot } from "@/features/projects/hooks";
 import { normalizePubkey } from "@/shared/lib/pubkey";
 
+export function effectiveProjectRepoSource(
+  selectedSource: "remote" | "local",
+  repositoryPath: string | undefined,
+): "remote" | "local" {
+  return repositoryPath ? "remote" : selectedSource;
+}
+
 export const PROJECT_TAB_CRUMB_LABELS: Record<string, string> = {
   files: "Files",
   activity: "Commits",
