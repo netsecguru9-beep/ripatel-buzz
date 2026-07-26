@@ -292,6 +292,7 @@ class _ThreadContent extends HookConsumerWidget {
                   ref,
                   channelId: channelId,
                   parentEventId: post.eventId,
+                  parentAuthorPubkey: post.pubkey,
                   content: content,
                   mentionPubkeys: mentionPubkeys,
                   mediaTags: mediaTags,

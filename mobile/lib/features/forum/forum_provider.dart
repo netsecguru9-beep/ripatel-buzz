@@ -93,6 +93,7 @@ Future<void> createForumReply(
   required String channelId,
   required String parentEventId,
   required String content,
+  String? parentAuthorPubkey,
   List<String> mentionPubkeys = const [],
   List<List<String>> mediaTags = const [],
 }) async {
@@ -100,10 +101,17 @@ Future<void> createForumReply(
   final session = ref.read(relaySessionProvider.notifier);
   final relay = SignedEventRelay(session: session, nsec: config.nsec);
 
+  // NIP-10 reply `p` tag: notify the parent author. Prepended so the
+  // normalization dedupes it against an explicit @mention and drops it on a
+  // self-reply (no self-notification).
+  final mentionsWithParent = <String>[
+    if (parentAuthorPubkey != null) parentAuthorPubkey,
+    ...mentionPubkeys,
+  ];
   final selfPubkey = relay.pubkey?.toLowerCase();
   final seen = <String>{?selfPubkey};
   final normalizedMentions = [
-    for (final pk in mentionPubkeys)
+    for (final pk in mentionsWithParent)
       if (seen.add(pk.toLowerCase())) pk,
   ];
 
