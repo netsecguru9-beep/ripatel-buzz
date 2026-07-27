@@ -326,11 +326,19 @@ export function useChannelPaneHandlers({
   );
 
   const handleToggleReaction = React.useCallback(
-    async (message: { id: string }, emoji: string, remove: boolean) => {
+    async (
+      message: { id: string; signerPubkey?: string },
+      emoji: string,
+      remove: boolean,
+    ) => {
       await toggleMutateRef.current({
         emoji,
         eventId: message.id,
         remove,
+        // NIP-25's `p` tag is the signer of the reacted-to event, not its
+        // displayed author — a relay-signed agent message resolves those to
+        // different pubkeys, and the protocol tag must be the signer.
+        targetPubkey: message.signerPubkey,
       });
     },
     [],
