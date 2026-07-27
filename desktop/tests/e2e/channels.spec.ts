@@ -1857,66 +1857,540 @@ test("shows and clears activity indicators for active channel agents", async ({
   await page.getByTestId("channel-agents").click();
   await expect(page.getByTestId("chat-title")).toHaveText("agents");
   await waitForMockLiveSubscription(page, "agents", KIND_TYPING_INDICATOR);
+  await page.waitForFunction(
+    () => typeof window.__BUZZ_E2E_SEED_ACTIVE_TURNS__ === "function",
+    null,
+    { timeout: 10_000 },
+  );
 
+  // A typing-only agent folds into the combined typing indicator group with
+  // the humans — status pills are observer-backed only, so no pill mounts
+  // (ChannelComposerActivityRow's source partition).
   await page.evaluate((pubkey) => {
     window.__BUZZ_E2E_EMIT_MOCK_TYPING__?.({
       channelName: "agents",
       pubkey,
     });
   }, TEST_IDENTITIES.alice.pubkey);
-
-  await expect(page.getByTestId("bot-activity-composer-trigger")).toBeVisible();
+  await expect(page.getByTestId("message-typing-indicator")).toBeVisible();
   await expect(
-    page.getByTestId("bot-activity-composer-trigger"),
-  ).not.toContainText("View activity");
-  await page.getByTestId("bot-activity-composer-trigger").click();
-  const aliceActivityItem = page.getByTestId(
-    `bot-activity-composer-item-${TEST_IDENTITIES.alice.pubkey}`,
+    page.getByTestId("message-typing-indicator-label"),
+  ).toContainText("alice");
+  await expect(page.getByTestId("bot-activity-composer-trigger")).toHaveCount(
+    0,
   );
-  await expect(aliceActivityItem).toBeVisible();
-  await expect(aliceActivityItem).toContainText("View activity");
-  await aliceActivityItem.click({ force: true });
+
+  // An observer-backed turn promotes the agent into a status pill; the
+  // observer signal outranks the typing fallback for the same channel, so
+  // the agent leaves the typing group at the same time.
+  await page.evaluate(
+    ({ channelId, pubkey }) => {
+      window.__BUZZ_E2E_SEED_ACTIVE_TURNS__?.({
+        agentPubkey: pubkey,
+        channelId,
+        turnId: "indicator-turn",
+      });
+    },
+    { channelId: AGENTS_CHANNEL_ID, pubkey: TEST_IDENTITIES.alice.pubkey },
+  );
+  await seedPillActivityMessage(page, {
+    agentPubkey: TEST_IDENTITIES.alice.pubkey,
+    atMs: Date.now(),
+    seq: Date.now(),
+    text: "Alice: indexing the channel history",
+  });
+
+  const activityPill = page.getByTestId("bot-activity-composer-trigger");
+  await expect(activityPill).toBeVisible();
+  await expect(activityPill).not.toContainText("View activity");
+  await expect(page.getByTestId("message-typing-indicator")).toHaveCount(0);
+  // Hovering the pill opens the live-activity preview.
+  await activityPill.hover();
+  await expect(page.getByTestId("composer-live-activity-feed")).toBeVisible();
+  // Clicking the pill promotes the agent's runtime into the aux panel,
+  // scoped to this channel and showing the agent's live transcript.
+  await activityPill.click();
   await expect(page.getByTestId("agent-session-thread-panel")).toBeVisible();
+  await expect(page.getByTestId("agent-session-scope-label")).toContainText(
+    "#agents",
+  );
   await expect(page.getByTestId("agent-session-thread-panel")).toContainText(
-    "alice",
+    "Alice: indexing the channel history",
   );
   // Opened from the composer with no prior pane: there is nowhere to go
   // "back" to, so the header shows only the close affordance.
   await expect(page.getByTestId("agent-session-back")).toHaveCount(0);
   await expect(page.getByTestId("auxiliary-panel-close")).toBeVisible();
-  await expect(page.getByTestId("agent-transcript-now-summary")).toHaveCount(0);
   await page.getByTestId("agent-session-settings-menu-trigger").click();
   await expect(page.getByTestId("agent-session-stop-turn")).toBeVisible();
   await expect(page.getByTestId("agent-session-stop-turn")).toBeDisabled();
   await page.keyboard.press("Escape");
-  await expect(page.getByTestId("agent-session-thread-panel")).toContainText(
-    "No ACP activity yet",
-  );
   await expect(page.getByTestId("message-typing-indicator")).toHaveCount(0);
 
-  await page.evaluate((pubkey) => {
-    window.__BUZZ_E2E_EMIT_MOCK_MESSAGE__?.({
-      channelName: "agents",
-      content: "Done.",
-      pubkey,
-    });
-  }, TEST_IDENTITIES.alice.pubkey);
+  // Completing the turn clears the pill; the agent's finished message lands
+  // in the timeline as usual.
+  await page.evaluate(
+    ({ channelId, pubkey }) => {
+      window.__BUZZ_E2E_SEED_ACTIVE_TURNS__?.({
+        agentPubkey: pubkey,
+        channelId,
+        turnId: "indicator-turn",
+        kind: "turn_completed",
+      });
+      window.__BUZZ_E2E_EMIT_MOCK_MESSAGE__?.({
+        channelName: "agents",
+        content: "Done.",
+        pubkey,
+      });
+    },
+    { channelId: AGENTS_CHANNEL_ID, pubkey: TEST_IDENTITIES.alice.pubkey },
+  );
 
   await expect(page.getByTestId("message-timeline")).toContainText("Done.");
   await expect(page.getByTestId("bot-activity-composer-trigger")).toHaveCount(
     0,
   );
 
-  await page.waitForTimeout(1_200);
+  // A fresh turn re-mounts the pill — the cleared state is not sticky.
+  await page.evaluate(
+    ({ channelId, pubkey }) => {
+      window.__BUZZ_E2E_SEED_ACTIVE_TURNS__?.({
+        agentPubkey: pubkey,
+        channelId,
+        turnId: "indicator-turn-2",
+      });
+    },
+    { channelId: AGENTS_CHANNEL_ID, pubkey: TEST_IDENTITIES.alice.pubkey },
+  );
+  await expect(page.getByTestId("bot-activity-composer-trigger")).toBeVisible();
+});
+
+test("composer does not shift when the activity row mounts and clears", async ({
+  page,
+}) => {
+  await page.goto("/");
+
+  await page.getByTestId("channel-agents").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("agents");
+  await page.waitForFunction(
+    () => typeof window.__BUZZ_E2E_SEED_ACTIVE_TURNS__ === "function",
+    null,
+    { timeout: 10_000 },
+  );
+
+  // The activity row below the composer has a fixed height (h-8.5 in
+  // ChannelComposerActivityRow) so the bottom-anchored composer must not move
+  // when the bot-activity trigger mounts into it or clears from it.
+  const composerBox = async () => {
+    const box = await page.getByTestId("message-composer").boundingBox();
+    if (!box) {
+      throw new Error("Composer is not visible.");
+    }
+    return box;
+  };
+  const idleComposerTop = (await composerBox()).y;
+
+  await page.evaluate(
+    ({ channelId, pubkey }) => {
+      window.__BUZZ_E2E_SEED_ACTIVE_TURNS__?.({
+        agentPubkey: pubkey,
+        channelId,
+        turnId: "no-shift-turn",
+      });
+    },
+    { channelId: AGENTS_CHANNEL_ID, pubkey: TEST_IDENTITIES.alice.pubkey },
+  );
+
+  await expect(page.getByTestId("bot-activity-composer-trigger")).toBeVisible();
+  expect((await composerBox()).y).toBeCloseTo(idleComposerTop, 0);
+
+  await page.evaluate(
+    ({ channelId, pubkey }) => {
+      window.__BUZZ_E2E_SEED_ACTIVE_TURNS__?.({
+        agentPubkey: pubkey,
+        channelId,
+        turnId: "no-shift-turn",
+        kind: "turn_completed",
+      });
+    },
+    { channelId: AGENTS_CHANNEL_ID, pubkey: TEST_IDENTITIES.alice.pubkey },
+  );
+
+  await expect(page.getByTestId("bot-activity-composer-trigger")).toHaveCount(
+    0,
+  );
+  expect((await composerBox()).y).toBeCloseTo(idleComposerTop, 0);
+
+  // The combined typing group mounts into the same fixed row — it must not
+  // move the composer either.
+  await waitForMockLiveSubscription(page, "agents", KIND_TYPING_INDICATOR);
   await page.evaluate((pubkey) => {
     window.__BUZZ_E2E_EMIT_MOCK_TYPING__?.({
       channelName: "agents",
       pubkey,
     });
   }, TEST_IDENTITIES.alice.pubkey);
+  await expect(page.getByTestId("message-typing-indicator")).toBeVisible();
+  expect((await composerBox()).y).toBeCloseTo(idleComposerTop, 0);
+});
 
-  await expect(page.getByTestId("bot-activity-composer-trigger")).toHaveCount(
+// ── Composer pill hover freeze ───────────────────────────────────────────────
+// Working pills reorder most-recently-active-first. While the cursor is
+// anywhere over the activity bar OR a hover card is showing, the strip must
+// not move under the cursor: pill order, membership, and widths are frozen,
+// and the queued reorder applies (animated) only after the hold releases
+// (BotActivityBar strip-level hover popover + bar-hover freeze).
+
+const PILL_AGENT_NOVA = "cc".repeat(32);
+const PILL_AGENT_ASTRA = "dd".repeat(32);
+const PILL_AGENT_SEEDS = [
+  {
+    pubkey: PILL_AGENT_NOVA,
+    name: "nova",
+    status: "running" as const,
+    channelNames: ["agents"],
+  },
+  {
+    pubkey: PILL_AGENT_ASTRA,
+    name: "astra",
+    status: "running" as const,
+    channelNames: ["agents"],
+  },
+];
+
+/**
+ * Seed one channel-scoped assistant-message observer event. Its transcript
+ * timestamp drives the strip's most-recent-first pill order, so tests pass
+ * explicit future `atMs` stamps to make the order deterministic.
+ */
+async function seedPillActivityMessage(
+  page: import("@playwright/test").Page,
+  input: { agentPubkey: string; atMs: number; seq: number; text: string },
+) {
+  await page.evaluate(
+    ({ agentPubkey, atMs, channelId, seq, text }) => {
+      const sessionId = `seed-session-${agentPubkey.slice(0, 6)}`;
+      window.__BUZZ_E2E_SEED_OBSERVER_EVENTS__?.({
+        agentPubkey,
+        events: [
+          {
+            seq,
+            timestamp: new Date(atMs).toISOString(),
+            kind: "acp_read",
+            agentIndex: 0,
+            channelId,
+            sessionId,
+            turnId: `seed-turn-${agentPubkey.slice(0, 6)}`,
+            payload: {
+              jsonrpc: "2.0",
+              method: "session/update",
+              params: {
+                sessionId,
+                update: {
+                  sessionUpdate: "agent_message_chunk",
+                  messageId: `seed-msg-${agentPubkey.slice(0, 6)}-${seq}`,
+                  content: { type: "text", text },
+                },
+              },
+            },
+          },
+        ],
+      });
+    },
+    { ...input, channelId: AGENTS_CHANNEL_ID },
+  );
+}
+
+/**
+ * Open #agents with two seeded working agents. Activity messages stamp nova
+ * as most recent, so the strip renders [nova, astra]. Returns the shared
+ * trigger locator and the timestamp base used for the seeds.
+ */
+async function openAgentsChannelWithTwoWorkingPills(
+  page: import("@playwright/test").Page,
+) {
+  await page.goto("/");
+  await page.getByTestId("channel-agents").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("agents");
+  await page.waitForFunction(
+    () => typeof window.__BUZZ_E2E_SEED_ACTIVE_TURNS__ === "function",
+    null,
+    { timeout: 10_000 },
+  );
+
+  const baseMs = Date.now();
+  await page.evaluate(
+    ({ agents, channelId }) => {
+      for (const [index, agentPubkey] of agents.entries()) {
+        window.__BUZZ_E2E_SEED_ACTIVE_TURNS__?.({
+          agentPubkey,
+          channelId,
+          turnId: `pill-turn-${index}`,
+        });
+      }
+    },
+    {
+      agents: [PILL_AGENT_ASTRA, PILL_AGENT_NOVA],
+      channelId: AGENTS_CHANNEL_ID,
+    },
+  );
+  // Future-stamped messages outrank the just-seeded turn events regardless
+  // of turn-seed timing: nova (+2s) newest, astra (+1s) second.
+  await seedPillActivityMessage(page, {
+    agentPubkey: PILL_AGENT_ASTRA,
+    atMs: baseMs + 1_000,
+    seq: baseMs + 10_001,
+    text: "Astra: reviewing the composer wiring",
+  });
+  await seedPillActivityMessage(page, {
+    agentPubkey: PILL_AGENT_NOVA,
+    atMs: baseMs + 2_000,
+    seq: baseMs + 10_002,
+    text: "Nova: tracing the observer store",
+  });
+
+  const triggers = page.getByTestId("bot-activity-composer-trigger");
+  await expect(triggers).toHaveCount(2);
+  await expect(triggers.first()).toHaveAttribute(
+    "aria-label",
+    "nova is working. View activity.",
+  );
+  return { baseMs, triggers };
+}
+
+test("hover card freezes pill order; queued reorder applies on close", async ({
+  page,
+}) => {
+  await installMockBridge(page, { managedAgents: PILL_AGENT_SEEDS });
+  const { baseMs, triggers } = await openAgentsChannelWithTwoWorkingPills(page);
+
+  const astraPill = page.getByRole("button", {
+    name: "astra is working. View activity.",
+  });
+  await astraPill.hover();
+  const feed = page.getByTestId("composer-live-activity-feed");
+  await expect(feed).toBeVisible();
+  await expect(page.getByTestId("composer-live-activity-open")).toHaveAttribute(
+    "aria-label",
+    /^Open astra's full activity/,
+  );
+  const heldBox = await astraPill.boundingBox();
+  if (!heldBox) {
+    throw new Error("Hovered pill is not visible.");
+  }
+
+  // Newest activity for astra would move her pill to the front — but a hover
+  // card is showing, so the strip must not move. Waiting on the pill's label
+  // to swap to the new message text proves the store update reached this
+  // strip's render; a broken freeze would have flipped the DOM order in that
+  // same commit, so no blind animation-length sleep is needed.
+  await seedPillActivityMessage(page, {
+    agentPubkey: PILL_AGENT_ASTRA,
+    atMs: baseMs + 5_000,
+    seq: baseMs + 10_003,
+    text: "Astra: verifying the turn-resurrection path",
+  });
+  await expect(astraPill).toContainText(
+    "Astra: verifying the turn-resurrection path",
+  );
+  await expect(feed).toBeVisible();
+  await expect(triggers.first()).toHaveAttribute(
+    "aria-label",
+    "nova is working. View activity.",
+  );
+  const stillHeldBox = await astraPill.boundingBox();
+  if (!stillHeldBox) {
+    throw new Error("Hovered pill is not visible after the reorder attempt.");
+  }
+  // Frozen order + pinned width: the hovered pill's slot and size held even
+  // though its label swapped to the new (longer) message text.
+  expect(stillHeldBox.x).toBeCloseTo(heldBox.x, 0);
+  expect(stillHeldBox.width).toBeCloseTo(heldBox.width, 0);
+
+  // Release the hover: the card closes and the queued reorder applies.
+  await page.getByTestId("chat-title").hover();
+  await expect(feed).toBeHidden();
+  await expect(triggers.first()).toHaveAttribute(
+    "aria-label",
+    "astra is working. View activity.",
+  );
+});
+
+test("hovering the bar itself freezes pill order without opening a card", async ({
+  page,
+}) => {
+  await installMockBridge(page, { managedAgents: PILL_AGENT_SEEDS });
+  const { baseMs, triggers } = await openAgentsChannelWithTwoWorkingPills(page);
+
+  // Park the cursor in the gap between the two pills — over the strip, not a
+  // pill trigger. The strip sizes to its content, so there is no reliable
+  // "empty right side"; the inter-pill gap is the one spot guaranteed to be
+  // strip-not-pill. This alone must engage the freeze; no card opens.
+  const novaBox = await triggers.first().boundingBox();
+  const astraBox = await triggers.nth(1).boundingBox();
+  if (!novaBox || !astraBox) {
+    throw new Error("Both pills must be visible.");
+  }
+  await page.mouse.move(
+    (novaBox.x + novaBox.width + astraBox.x) / 2,
+    novaBox.y + novaBox.height / 2,
+  );
+  // The bar hold pins every pill's width via an inline style — waiting for
+  // it proves the freeze is engaged before the reorder attempt below.
+  await expect(triggers.first()).toHaveAttribute("style", /width/);
+  await expect(page.getByTestId("composer-live-activity-feed")).toHaveCount(0);
+
+  // Newest activity for astra would move her pill to the front — but the
+  // cursor is over the bar, so the order stays frozen. The label swap
+  // confirms the store update reached the strip without a blind sleep.
+  await seedPillActivityMessage(page, {
+    agentPubkey: PILL_AGENT_ASTRA,
+    atMs: baseMs + 5_000,
+    seq: baseMs + 10_003,
+    text: "Astra: verifying the turn-resurrection path",
+  });
+  await expect(triggers.nth(1)).toContainText(
+    "Astra: verifying the turn-resurrection path",
+  );
+  await expect(page.getByTestId("composer-live-activity-feed")).toHaveCount(0);
+  await expect(triggers.first()).toHaveAttribute(
+    "aria-label",
+    "nova is working. View activity.",
+  );
+
+  // Leaving the bar releases the hold: the queued reorder applies.
+  await page.getByTestId("chat-title").hover();
+  await expect(triggers.first()).toHaveAttribute(
+    "aria-label",
+    "astra is working. View activity.",
+  );
+});
+
+test("hovering across pills switches a single live-activity card", async ({
+  page,
+}) => {
+  await installMockBridge(page, { managedAgents: PILL_AGENT_SEEDS });
+  await openAgentsChannelWithTwoWorkingPills(page);
+
+  const novaPill = page.getByRole("button", {
+    name: "nova is working. View activity.",
+  });
+  const astraPill = page.getByRole("button", {
+    name: "astra is working. View activity.",
+  });
+  const feed = page.getByTestId("composer-live-activity-feed");
+  const openOverlay = page.getByTestId("composer-live-activity-open");
+
+  await novaPill.hover();
+  await expect(feed).toBeVisible();
+  await expect(openOverlay).toHaveAttribute(
+    "aria-label",
+    /^Open nova's full activity/,
+  );
+
+  // Traveling to the other pill swaps the card immediately — one card, no
+  // double-open, no stuck card from the old pill's close timer. Wait for the
+  // old card's ~150ms exit animation with retrying count assertions first;
+  // attribute assertions would hit a non-retrying strict-mode violation
+  // while both cards are briefly mounted.
+  await astraPill.hover();
+  await expect(openOverlay).toHaveCount(1);
+  await expect(feed).toHaveCount(1);
+  await expect(openOverlay).toHaveAttribute(
+    "aria-label",
+    /^Open astra's full activity/,
+  );
+});
+
+test("narrow strip scrolls horizontally with edge fades instead of compressing pills", async ({
+  page,
+}) => {
+  await installMockBridge(page, { managedAgents: PILL_AGENT_SEEDS });
+  await openAgentsChannelWithTwoWorkingPills(page);
+
+  // Constrain the activity row directly (instead of resizing the whole
+  // window) so the overflow condition is deterministic regardless of the
+  // app's responsive layout — this mirrors a narrow thread panel, where the
+  // same strip renders in the thread composer toolbar.
+  await page
+    .getByTestId("channel-composer-activity-row")
+    .evaluate((element) => {
+      element.style.width = "300px";
+    });
+
+  const scroller = page.getByTestId("bot-activity-strip-scroller");
+  await expect
+    .poll(() => scroller.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBeGreaterThan(0);
+
+  // Pills keep a readable natural width instead of compressing into
+  // slivers to fit.
+  const triggers = page.getByTestId("bot-activity-composer-trigger");
+  const firstBox = await triggers.first().boundingBox();
+  expect(firstBox?.width ?? 0).toBeGreaterThan(120);
+
+  // At rest the strip is pinned to the start: clipped content (and its
+  // fade affordance) on the trailing side only.
+  await expect(page.getByTestId("bot-activity-strip-fade-end")).toBeVisible();
+  await expect(page.getByTestId("bot-activity-strip-fade-start")).toHaveCount(
     0,
+  );
+
+  // Scrolling to the far end swaps the fades to the leading side.
+  await scroller.evaluate((el) => {
+    el.scrollLeft = el.scrollWidth;
+  });
+  await expect(page.getByTestId("bot-activity-strip-fade-start")).toBeVisible();
+  await expect(page.getByTestId("bot-activity-strip-fade-end")).toHaveCount(0);
+});
+
+test("lone pill shrinks to fit a narrow container without scroll fades", async ({
+  page,
+}) => {
+  await installMockBridge(page, { managedAgents: PILL_AGENT_SEEDS });
+  await page.goto("/");
+  await page.getByTestId("channel-agents").click();
+  await expect(page.getByTestId("chat-title")).toHaveText("agents");
+  await page.waitForFunction(
+    () => typeof window.__BUZZ_E2E_SEED_ACTIVE_TURNS__ === "function",
+    null,
+    { timeout: 10_000 },
+  );
+  await page.evaluate(
+    ({ agentPubkey, channelId }) => {
+      window.__BUZZ_E2E_SEED_ACTIVE_TURNS__?.({
+        agentPubkey,
+        channelId,
+        turnId: "lone-pill-turn",
+      });
+    },
+    { agentPubkey: PILL_AGENT_NOVA, channelId: AGENTS_CHANNEL_ID },
+  );
+
+  const trigger = page.getByTestId("bot-activity-composer-trigger");
+  await expect(trigger).toHaveCount(1);
+
+  // Narrower than the pill's natural width: a lone pill must shrink and
+  // ellipsize rather than overflow into scroll — an edge fade over a single
+  // pill reads as a cut-off bug, not a "more pills off view" affordance.
+  const row = page.getByTestId("channel-composer-activity-row");
+  await row.evaluate((element) => {
+    element.style.width = "160px";
+  });
+
+  const scroller = page.getByTestId("bot-activity-strip-scroller");
+  await expect
+    .poll(() => scroller.evaluate((el) => el.scrollWidth - el.clientWidth))
+    .toBe(0);
+  await expect(page.getByTestId("bot-activity-strip-fade-end")).toHaveCount(0);
+  await expect(page.getByTestId("bot-activity-strip-fade-start")).toHaveCount(
+    0,
+  );
+
+  const pillBox = await trigger.boundingBox();
+  const rowBox = await row.boundingBox();
+  expect(pillBox?.width ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(
+    rowBox?.width ?? 0,
   );
 });
 
