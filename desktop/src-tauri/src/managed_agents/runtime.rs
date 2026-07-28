@@ -860,6 +860,37 @@ pub fn spawn_agent_child(
     for (key, value) in &descriptor.env {
         command.env(key, value);
     }
+
+    // ── Provider credential aliases ───────────────────────────────────
+    //
+    // Buzz keeps one secret per provider under a canonical env key; runtimes
+    // that read a different key need the same value under their own name.
+    // Written after `descriptor.env` so the alias sees the fully layered env,
+    // and `runtime_credential_alias_env` yields nothing when the user set the
+    // native key themselves, so this cannot clobber an explicit value.
+    if runtime_meta.is_some_and(|meta| meta.id == "goose") {
+        // The config file is only worth reading when neither cheaper source
+        // resolves a provider.
+        let file_cfg = super::env_vars::goose_effective_provider(
+            &descriptor.env,
+            effective_provider.as_deref(),
+            None,
+        )
+        .is_none()
+        .then(super::config_bridge::read_goose_file_config)
+        .flatten();
+        let provider = super::env_vars::goose_effective_provider(
+            &descriptor.env,
+            effective_provider.as_deref(),
+            file_cfg.as_ref().and_then(|cfg| cfg.provider.as_deref()),
+        );
+        for (key, value) in
+            super::env_vars::runtime_credential_alias_env(Some("goose"), provider, &descriptor.env)
+        {
+            command.env(key, value);
+        }
+    }
+
     configure_runtime_cli(&mut command, runtime_meta);
 
     // Buzz shared compute is stored as a native provider; derive the OpenAI-compatible
