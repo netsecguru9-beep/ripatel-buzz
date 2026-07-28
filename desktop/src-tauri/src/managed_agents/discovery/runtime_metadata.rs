@@ -1,3 +1,16 @@
+/// Provider and environment translation for one normalized provider.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RuntimeProviderEnvMapping {
+    /// Provider id stored by Buzz's normalized agent configuration.
+    pub provider_id: &'static str,
+    /// Provider id expected by the runtime.
+    pub runtime_provider_id: &'static str,
+    /// Canonical Buzz env key containing this provider's base URL.
+    pub provider_url_env_var: Option<&'static str>,
+    /// Canonical Buzz env key → runtime-native env key aliases.
+    pub env_aliases: &'static [(&'static str, &'static str)],
+}
+
 /// Static capabilities and installation metadata for a known ACP runtime.
 pub(crate) struct KnownAcpRuntime {
     pub id: &'static str,
@@ -40,6 +53,9 @@ pub(crate) struct KnownAcpRuntime {
     pub supports_acp_model_switching: bool,
     pub model_env_var: Option<&'static str>,
     pub provider_env_var: Option<&'static str>,
+    /// Provider/env translations applied after effective config and user-env
+    /// precedence are resolved.
+    pub provider_env_mappings: &'static [RuntimeProviderEnvMapping],
     pub provider_locked: bool,
     pub default_env: &'static [(&'static str, &'static str)],
     pub config_file_path: Option<&'static str>,

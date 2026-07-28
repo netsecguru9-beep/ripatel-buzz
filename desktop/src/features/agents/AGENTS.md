@@ -147,6 +147,11 @@ with a TypeScript lookup table or an id comparison in a component.
    themselves. Never synthesize a run location a surface doesn't have. Don't
    expose `respond-to`, `allowlist`, Nostr, or harness jargon in primary UI
    copy.
+12. **Provider translation belongs to runtime metadata.** When Buzz's canonical
+    provider ID or env names differ from what a harness reads, declare the
+    mapping on `KnownAcpRuntime` and apply it after effective config precedence
+    is resolved. Do not duplicate provider aliases in UI components or
+    individual readiness, discovery, and spawn call sites.
 
 ## The tests that enforce this
 
