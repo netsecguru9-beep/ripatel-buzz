@@ -38,6 +38,10 @@ keypair.
   migrations.
 - The stack uses Postgres, Redis, MinIO, and a git data volume because
   those are real Buzz dependencies today. Minimal mode can simplify this later.
+- `git-data-init` chowns the `buzz-git-data` volume to uid/gid `1000` before
+  the relay starts. Fresh Docker named volumes are root-owned; without this
+  step the non-root relay cannot create `/data/git/.pack-cache` and
+  restart-loops.
 
 Run `./run.sh backup-hint` for the backup checklist.
 

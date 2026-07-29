@@ -2,7 +2,11 @@ import * as React from "react";
 import { Check, Copy, KeyRound, ShieldX, Ticket } from "lucide-react";
 
 import { useCommunityOnboarding } from "@/features/onboarding/communityOnboarding";
-import { nsecToNpub, pubkeyToNpub } from "@/shared/lib/nostrUtils";
+import {
+  normalizePrivateKeyToNsec,
+  nsecToNpub,
+  pubkeyToNpub,
+} from "@/shared/lib/nostrUtils";
 import { Badge } from "@/shared/ui/badge";
 import { Button } from "@/shared/ui/button";
 import { Input } from "@/shared/ui/input";
@@ -63,9 +67,10 @@ export function MembershipDenied({
   }, [npub]);
 
   const handleImportKey = React.useCallback(async () => {
-    if (!previewNpub) {
+    const normalizedNsec = normalizePrivateKeyToNsec(trimmedNsec);
+    if (!previewNpub || !normalizedNsec) {
       setImportError(
-        "That doesn't look like a valid nsec. Paste an nsec1 key.",
+        "That doesn't look like a valid key. Paste an nsec1… or 64-char hex secret.",
       );
       return;
     }
@@ -74,7 +79,7 @@ export function MembershipDenied({
     setIsImportingKey(true);
 
     try {
-      await onImportKey(trimmedNsec);
+      await onImportKey(normalizedNsec);
     } catch (error) {
       setImportError(
         error instanceof Error ? error.message : "Failed to import key.",
