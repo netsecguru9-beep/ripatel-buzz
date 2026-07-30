@@ -1416,15 +1416,11 @@ fn discover_acp_runtime_phase1(runtime: &'static KnownAcpRuntime) -> PartialEntr
             requires_external_cli: runtime.underlying_cli.is_some(),
             underlying_cli_path,
             node_required,
-            // Filled in by the auth-probe phase in full catalog discovery.
             auth_status: AuthStatus::Unknown,
             login_hint: None,
             source: HarnessSource::Builtin,
-            // Builtin entries have no user-editable env; definition_env is empty.
             definition_env: Default::default(),
-            supports_acp_native_config: runtime.supports_acp_native_config,
-            supports_acp_model_switching: runtime.supports_acp_model_switching,
-            mcp_hooks: runtime.mcp_hooks,
+            capabilities: runtime.into(),
         },
     }
 }
@@ -1535,11 +1531,8 @@ fn preset_catalog_entry(
         auth_status: AuthStatus::NotApplicable,
         login_hint: None,
         source: HarnessSource::Preset,
-        // Preset entries have static, non-editable env; definition_env is empty.
         definition_env: Default::default(),
-        supports_acp_native_config: false,
-        supports_acp_model_switching: false,
-        mcp_hooks: false,
+        capabilities: Default::default(),
     }
 }
 
@@ -1800,16 +1793,11 @@ pub fn discover_acp_runtimes_from(
                 requires_external_cli: false,
                 underlying_cli_path: None,
                 node_required: false,
-                // No auth probe for custom harnesses.
                 auth_status: AuthStatus::NotApplicable,
                 login_hint: None,
                 source: HarnessSource::Custom,
-                // Carry definition env into the catalog so the edit form can
-                // read it back — prevents silently erasing env on save.
                 definition_env: def.env.clone(),
-                supports_acp_native_config: false,
-                supports_acp_model_switching: false,
-                mcp_hooks: false,
+                capabilities: Default::default(),
             });
         }
     }
