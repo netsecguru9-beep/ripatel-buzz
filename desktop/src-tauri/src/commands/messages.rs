@@ -77,6 +77,7 @@ pub async fn get_feed(
             buzz_core_pkg::kind::KIND_GIT_PULL_REQUEST,
             buzz_core_pkg::kind::KIND_GIT_PR_UPDATE,
             buzz_core_pkg::kind::KIND_GIT_ISSUE,
+            buzz_core_pkg::kind::KIND_GIT_ISSUE_ASSIGNEE,
             buzz_core_pkg::kind::KIND_GIT_STATUS_OPEN,
             buzz_core_pkg::kind::KIND_GIT_STATUS_MERGED,
             buzz_core_pkg::kind::KIND_GIT_STATUS_CLOSED,
