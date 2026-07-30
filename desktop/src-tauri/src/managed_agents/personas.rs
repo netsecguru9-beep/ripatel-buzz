@@ -364,6 +364,11 @@ pub(crate) fn load_personas_from_path(
 }
 
 pub fn save_personas(app: &AppHandle, records: &[AgentDefinition]) -> Result<(), String> {
+    for record in records {
+        if let Some(provider) = record.provider.as_deref() {
+            crate::managed_agents::validate_provider_value(provider)?;
+        }
+    }
     let mut sorted = records.to_vec();
     sort_personas(&mut sorted);
 

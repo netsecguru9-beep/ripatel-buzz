@@ -626,6 +626,7 @@ mod tests {
             supports_acp_model_switching: false,
             model_env_var: Some("GOOSE_MODEL"),
             provider_env_var: Some("GOOSE_PROVIDER"),
+            provider_env_mappings: &[],
             provider_locked: false,
             default_env: &[],
             config_file_path: Some("~/.config/goose/config.yaml"),
@@ -639,7 +640,6 @@ mod tests {
             auth_probe_args: None,
         }
     }
-
     fn agent_record() -> ManagedAgentRecord {
         ManagedAgentRecord {
             pubkey: "agent".to_string(),

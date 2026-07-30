@@ -10,9 +10,11 @@ use crate::managed_agents::{
     HarnessSource,
 };
 
+mod provider_env;
 mod runtime_metadata;
 
-pub(crate) use runtime_metadata::KnownAcpRuntime;
+use provider_env::GOOSE_PROVIDER_ENV_MAPPINGS;
+pub(crate) use runtime_metadata::{KnownAcpRuntime, RuntimeProviderEnvMapping};
 
 const GOOSE_AVATAR_URL: &str = "https://goose-docs.ai/img/logo_dark.png";
 const CLAUDE_CODE_AVATAR_URL: &str = "https://anthropic.gallerycdn.vsassets.io/extensions/anthropic/claude-code/2.1.77/1773707456892/Microsoft.VisualStudio.Services.Icons.Default";
@@ -58,9 +60,7 @@ fn common_binary_paths() -> &'static [PathBuf] {
                         .join("bin"),
                 );
             }
-            // Goose's legacy Windows installer (superseded by #2680) unpacked
-            // to %USERPROFILE%\goose\goose.exe, which is on no standard PATH —
-            // without this probe those installs stay permanently undiscovered.
+            // Probe the legacy Goose installer path, which is not on standard PATH.
             if let Some(profile) = std::env::var_os("USERPROFILE") {
                 paths.push(PathBuf::from(profile).join("goose"));
             }
@@ -80,8 +80,7 @@ const KNOWN_ACP_RUNTIMES: &[KnownAcpRuntime] = &[
         mcp_hooks: false,
         underlying_cli: Some("goose"),
         cli_install_commands: &["curl -fsSL https://github.com/aaif-goose/goose/releases/download/stable/download_cli.sh | CONFIGURE=false bash"],
-        // Goose's stable release currently publishes only the Unix installer;
-        // its official Windows instructions intentionally point at this main-branch script.
+        // Goose's official Windows install still uses the main-branch script.
         cli_install_commands_windows: &["powershell.exe -NoProfile -ExecutionPolicy Bypass -Command \"$env:CONFIGURE='false'; irm https://raw.githubusercontent.com/aaif-goose/goose/main/download_cli.ps1 | iex\""],
         adapter_install_commands: &[],
         cli_install_instructions_url: "https://goose-docs.ai/docs/getting-started/installation/",
@@ -92,6 +91,7 @@ const KNOWN_ACP_RUNTIMES: &[KnownAcpRuntime] = &[
         supports_acp_model_switching: false,
         model_env_var: Some("GOOSE_MODEL"),
         provider_env_var: Some("GOOSE_PROVIDER"),
+        provider_env_mappings: GOOSE_PROVIDER_ENV_MAPPINGS,
         provider_locked: false,
         default_env: &[("GOOSE_MODE", "auto")],
         config_file_path: Some("~/.config/goose/config.yaml"),
@@ -124,6 +124,7 @@ const KNOWN_ACP_RUNTIMES: &[KnownAcpRuntime] = &[
         supports_acp_model_switching: false,
         model_env_var: None,
         provider_env_var: None,
+        provider_env_mappings: &[],
         provider_locked: true,
         default_env: &[],
         config_file_path: Some("~/.claude/settings.json"),
@@ -156,6 +157,7 @@ const KNOWN_ACP_RUNTIMES: &[KnownAcpRuntime] = &[
         supports_acp_model_switching: false,
         model_env_var: None,
         provider_env_var: None,
+        provider_env_mappings: &[],
         provider_locked: false,
         default_env: &[],
         config_file_path: Some("~/.codex/config.toml"),
@@ -189,6 +191,7 @@ const KNOWN_ACP_RUNTIMES: &[KnownAcpRuntime] = &[
         supports_acp_model_switching: true,
         model_env_var: Some("BUZZ_AGENT_MODEL"),
         provider_env_var: Some("BUZZ_AGENT_PROVIDER"),
+        provider_env_mappings: &[],
         provider_locked: false,
         default_env: &[],
         config_file_path: None,
@@ -274,12 +277,10 @@ pub(crate) fn known_acp_runtime_exact(id: &str) -> Option<&'static KnownAcpRunti
 
 /// The agent command a freshly-created agent defaults to when the create
 /// request supplies none. Resolves the bundled `buzz-agent` from the catalog so
-/// the default cannot drift from the provider definition. Falls back to the id
-/// if the catalog entry is missing.
+/// the default cannot drift from the provider definition.
 ///
 /// The previous default was the bare global `goose`, which is not on PATH on a
 /// stock Windows install: every worker failed with `program not found`. The
-/// bundled `buzz-agent` ships with the app and resolves on every platform.
 pub fn default_agent_command() -> String {
     known_acp_runtime_exact("buzz-agent")
         .and_then(|p| p.commands.first().copied())
@@ -293,7 +294,6 @@ pub fn default_agent_command() -> String {
 ///   1. explicit override (non-empty) — a deliberate per-instance pin;
 ///   2. the record's own `runtime` id mapped to its primary command —
 ///      records materialize their runtime at create/migration time;
-///      checks both static builtins AND the loaded preset/custom registry;
 ///   3. legacy fallback: the linked persona's `runtime` (records created
 ///      before the unified model carry `persona_id` but no `runtime`);
 ///   4. `default_agent_command()`.

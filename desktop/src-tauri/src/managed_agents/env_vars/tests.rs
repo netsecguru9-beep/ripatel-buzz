@@ -190,6 +190,19 @@ fn validate_keys_accepts_normal_env() {
 }
 
 #[test]
+fn validate_keys_rejects_credential_bearing_openai_compatible_base_url() {
+    for key in ["OPENAI_COMPAT_BASE_URL", "GOOSE_PROVIDER__HOST"] {
+        let env = map(&[(key, "https://user:secret@example.com/v1")]);
+        let err = validate_user_env_keys(&env).expect_err("unsafe base URL must be rejected");
+        assert!(err.contains("cannot include credentials"), "got: {err}");
+        assert!(
+            !err.contains("secret"),
+            "error must not echo URL values: {err}"
+        );
+    }
+}
+
+#[test]
 fn validate_keys_rejects_reserved() {
     let env = map(&[("BUZZ_PRIVATE_KEY", "nsec1evil")]);
     let err = validate_user_env_keys(&env).unwrap_err();

@@ -25,7 +25,7 @@ pub(crate) use metadata::{
     resolve_effective_prompt_model_provider, resolve_session_title, runtime_metadata_env_vars,
     SESSION_TITLE_ENV_VAR,
 };
-
+pub(crate) mod provider_env;
 mod stop;
 pub(crate) use stop::managed_agent_runtime_keys;
 pub use stop::{stop_managed_agent_process, stop_managed_agent_workspace_pair};
