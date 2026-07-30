@@ -147,7 +147,10 @@ mod tests {
 
         assert!(resolve_destructive_test_database_url(None, Some(url.clone())).is_err());
         assert!(resolve_destructive_test_database_url(Some("0"), Some(url.clone())).is_err());
+        assert!(resolve_destructive_test_database_url(Some("true"), Some(url.clone())).is_err());
         assert!(resolve_destructive_test_database_url(Some("1"), None).is_err());
+        assert!(resolve_destructive_test_database_url(Some("1"), Some(String::new())).is_err());
+        assert!(resolve_destructive_test_database_url(Some("1"), Some(" \t".to_owned())).is_err());
         assert_eq!(
             resolve_destructive_test_database_url(Some("1"), Some(url.clone())),
             Ok(url)
