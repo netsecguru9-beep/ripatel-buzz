@@ -181,10 +181,7 @@ export function ProjectDetailScreen(props: ProjectDetailScreenProps) {
     [],
   );
   const handleGoToProjectHome = React.useCallback(() => {
-    if (repoPath) {
-      void goProject(projectId, { replace: true });
-      return;
-    }
+    if (repoPath) return void goProject(projectId, { replace: true });
     setSelectedPullRequestId(null);
     setSelectedIssueId(null);
     setSelectedCommitHash(null);
