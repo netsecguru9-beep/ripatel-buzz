@@ -1416,12 +1416,11 @@ fn discover_acp_runtime_phase1(runtime: &'static KnownAcpRuntime) -> PartialEntr
             requires_external_cli: runtime.underlying_cli.is_some(),
             underlying_cli_path,
             node_required,
-            // Filled in by the auth-probe phase in full catalog discovery.
             auth_status: AuthStatus::Unknown,
             login_hint: None,
             source: HarnessSource::Builtin,
-            // Builtin entries have no user-editable env; definition_env is empty.
             definition_env: Default::default(),
+            capabilities: runtime.into(),
         },
     }
 }
@@ -1532,8 +1531,8 @@ fn preset_catalog_entry(
         auth_status: AuthStatus::NotApplicable,
         login_hint: None,
         source: HarnessSource::Preset,
-        // Preset entries have static, non-editable env; definition_env is empty.
         definition_env: Default::default(),
+        capabilities: Default::default(),
     }
 }
 
@@ -1794,13 +1793,11 @@ pub fn discover_acp_runtimes_from(
                 requires_external_cli: false,
                 underlying_cli_path: None,
                 node_required: false,
-                // No auth probe for custom harnesses.
                 auth_status: AuthStatus::NotApplicable,
                 login_hint: None,
                 source: HarnessSource::Custom,
-                // Carry definition env into the catalog so the edit form can
-                // read it back — prevents silently erasing env on save.
                 definition_env: def.env.clone(),
+                capabilities: Default::default(),
             });
         }
     }
@@ -1855,5 +1852,7 @@ pub fn managed_agent_avatar_url(command: &str) -> Option<String> {
     Some(runtime.avatar_url.to_string())
 }
 
+#[cfg(test)]
+mod capability_manifest_tests;
 #[cfg(test)]
 mod tests;
