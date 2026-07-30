@@ -43,6 +43,9 @@ const HARNESS_DESCRIPTIONS: Record<string, string> = {
   // Sources: https://github.com/openclaw/openclaw,
   // https://docs.openclaw.ai/start/getting-started
   openclaw: "A personal AI assistant that runs on your own devices.",
+  // Source: https://github.com/google-gemini/gemini-cli — "an open-source
+  // AI agent that brings the power of Gemini directly into your terminal".
+  gemini: "Google's open-source AI agent for the terminal, powered by Gemini.",
 };
 
 /**
