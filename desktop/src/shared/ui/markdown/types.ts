@@ -1,4 +1,5 @@
 import type { ParsedMessageLink } from "@/features/messages/lib/messageLink";
+import type { ParsedRepoFileLink } from "@/features/projects/lib/repoFileLink";
 import type { Channel } from "@/shared/api/types";
 import type { CustomEmoji } from "@/shared/lib/remarkCustomEmoji";
 import type { VideoReviewContext } from "../VideoPlayer";
@@ -32,6 +33,7 @@ export type MarkdownRuntime = {
   mentionPubkeysByName?: Record<string, string>;
   onOpenChannel: (channelId: string) => void;
   onOpenMessageLink: (link: ParsedMessageLink) => void;
+  onOpenRepoFileLink: (link: ParsedRepoFileLink) => void;
   /** Display name of the message author sharing an agent snapshot. */
   snapshotSharedBy?: string;
   /**

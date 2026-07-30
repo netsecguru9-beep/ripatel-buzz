@@ -97,6 +97,8 @@ export function useAppNavigation() {
         commitHash?: string;
         pullRequestId?: string;
         issueId?: string;
+        repoRef?: string;
+        repoPath?: string;
       },
     ) =>
       commitNavigation(
@@ -113,6 +115,8 @@ export function useAppNavigation() {
               ? { pullRequestId: behavior.pullRequestId }
               : {}),
             ...(behavior?.issueId ? { issueId: behavior.issueId } : {}),
+            ...(behavior?.repoRef ? { repoRef: behavior.repoRef } : {}),
+            ...(behavior?.repoPath ? { repoPath: behavior.repoPath } : {}),
           },
         },
         behavior,

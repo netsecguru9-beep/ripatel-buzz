@@ -21,6 +21,7 @@ import {
   commitAuthorPubkeysFromPullRequests,
   type ViewerGitIdentity,
 } from "@/features/projects/lib/projectContributorMatching";
+import { projectTabForRepositoryTarget } from "@/features/projects/lib/repositoryDeepLinkTarget";
 import type { UserProfileLookup } from "@/features/profile/lib/identity";
 import { Button } from "@/shared/ui/button";
 import { Tabs, TabsContent } from "@/shared/ui/tabs";
@@ -127,6 +128,7 @@ export function WorkspaceTabs({
   onSelectedTabChange,
   onBranchChange,
   onOpenMergeRecoveryTerminal,
+  onOpenRepositoryRoot,
   onOpenTerminal,
   snapshot,
   snapshotError,
@@ -134,6 +136,8 @@ export function WorkspaceTabs({
   profiles,
   repoContributors,
   repoSource,
+  repositoryPath,
+  repositoryRef,
   sourceControls,
   terminalTitle,
   viewerGitIdentity,
@@ -164,6 +168,7 @@ export function WorkspaceTabs({
   onSelectedTabChange?: (tab: string) => void;
   onBranchChange: (branch: string | null) => void;
   onOpenMergeRecoveryTerminal?: OpenMergeRecoveryTerminal;
+  onOpenRepositoryRoot: () => void;
   onOpenTerminal?: () => void;
   snapshot: ProjectRepoSnapshot | null | undefined;
   snapshotError: unknown;
@@ -171,6 +176,8 @@ export function WorkspaceTabs({
   profiles?: UserProfileLookup;
   repoContributors: ProjectRepoContributor[];
   repoSource: "remote" | "local";
+  repositoryPath?: string;
+  repositoryRef?: string;
   /** Branch picker + remote/local toggle for the Code tab header. */
   sourceControls?: RepoSourceHeaderControls;
   terminalTitle?: string;
@@ -196,7 +203,9 @@ export function WorkspaceTabs({
       (pullRequest) => pullRequest.id === selectedPullRequestId,
     ) ?? null;
   const isPullRequestSelected = Boolean(selectedPullRequest);
-  const [selectedTab, setSelectedTab] = React.useState("overview");
+  const [selectedTab, setSelectedTab] = React.useState<string>(() =>
+    projectTabForRepositoryTarget(repositoryPath),
+  );
   const [pullRequestCommentTarget, setPullRequestCommentTarget] =
     React.useState<{
       anchor: ProjectPullRequestCommentAnchor;
@@ -205,6 +214,10 @@ export function WorkspaceTabs({
   const [createIssueOpen, setCreateIssueOpen] = React.useState(false);
   const [createPullRequestOpen, setCreatePullRequestOpen] =
     React.useState(false);
+
+  React.useEffect(() => {
+    setSelectedTab(projectTabForRepositoryTarget(repositoryPath));
+  }, [repositoryPath]);
 
   React.useEffect(() => {
     onSelectedTabChange?.(selectedTab);
@@ -468,9 +481,12 @@ export function WorkspaceTabs({
           fallbackAuthorPubkey={project.owner}
           files={files}
           isLoading={displayedSnapshotLoading}
+          onOpenRepositoryRoot={onOpenRepositoryRoot}
           profiles={profiles}
           snapshot={displayedSnapshot}
           sourceControls={sourceControls}
+          targetPath={repositoryPath}
+          targetRef={repositoryRef}
         />
       </TabsContent>
 
