@@ -14,6 +14,7 @@ export function UserProfilePersonaDialogs({
   isPending,
   personaDialogState,
   personaToDelete,
+  providerInstanceCount,
   runtimes,
   runtimesLoading,
   updateError,
@@ -28,6 +29,8 @@ export function UserProfilePersonaDialogs({
   isPending: boolean;
   personaDialogState: PersonaDialogState | null;
   personaToDelete: AgentPersona | null;
+  /** How many of those instances are provider-hosted. */
+  providerInstanceCount: number;
   runtimes: AcpRuntimeCatalogEntry[];
   runtimesLoading: boolean;
   updateError: Error | null;
@@ -66,6 +69,7 @@ export function UserProfilePersonaDialogs({
         }}
         open={personaToDelete !== null}
         persona={personaToDelete}
+        providerInstanceCount={providerInstanceCount}
       />
     </>
   );
