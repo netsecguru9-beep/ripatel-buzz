@@ -177,6 +177,77 @@ impl MediaStorage {
         }
     }
 
+    /// Resolve a media payload to its new-first, legacy-fallback object key.
+    ///
+    /// Only an actual not-found result advances to the legacy candidate. Any
+    /// authorization, transport, throttling, or service error is returned so
+    /// the compatibility path cannot mask an unhealthy object store.
+    pub async fn resolve_read_key(
+        &self,
+        ctx: &TenantContext,
+        payload_name: &str,
+    ) -> Result<String, MediaError> {
+        let candidates = match crate::keys::read_candidates(ctx, payload_name) {
+            Ok(candidates) => candidates,
+            Err(_) => {
+                metrics::counter!(
+                    "buzz_media_s3_read_resolutions_total",
+                    "result" => "missing"
+                )
+                .increment(1);
+                return Err(MediaError::NotFound);
+            }
+        };
+
+        match self.head_with_metadata(&candidates.sharded).await {
+            Ok(Some(_)) => {
+                metrics::counter!(
+                    "buzz_media_s3_read_resolutions_total",
+                    "result" => "sharded"
+                )
+                .increment(1);
+                Ok(candidates.sharded)
+            }
+            Ok(None) => {
+                metrics::counter!("buzz_media_s3_read_fallbacks_total").increment(1);
+                match self.head_with_metadata(&candidates.legacy).await {
+                    Ok(Some(_)) => {
+                        metrics::counter!(
+                            "buzz_media_s3_read_resolutions_total",
+                            "result" => "legacy"
+                        )
+                        .increment(1);
+                        Ok(candidates.legacy)
+                    }
+                    Ok(None) => {
+                        metrics::counter!(
+                            "buzz_media_s3_read_resolutions_total",
+                            "result" => "missing"
+                        )
+                        .increment(1);
+                        Err(MediaError::NotFound)
+                    }
+                    Err(error) => {
+                        metrics::counter!(
+                            "buzz_media_s3_read_resolutions_total",
+                            "result" => "storage_error"
+                        )
+                        .increment(1);
+                        Err(error)
+                    }
+                }
+            }
+            Err(error) => {
+                metrics::counter!(
+                    "buzz_media_s3_read_resolutions_total",
+                    "result" => "storage_error"
+                )
+                .increment(1);
+                Err(error)
+            }
+        }
+    }
+
     /// Build the community-scoped sidecar key for a given sha256 (bare hash).
     ///
     /// Raw media bytes remain shared content-addressed CAS (`{sha}.{ext}`), but
