@@ -26,9 +26,14 @@ import {
 } from "@/features/messages/lib/threadTreeLayout";
 import {
   KIND_HUDDLE_STARTED,
+  KIND_JOB_RESULT,
   KIND_STREAM_MESSAGE_DIFF,
 } from "@/shared/constants/kinds";
 import { getConfigNudgeAuthorPubkey } from "@/features/messages/ui/configNudgeAuthPubkey";
+import {
+  getJobResultRequestId,
+  parseJobResultContent,
+} from "@/features/messages/lib/jobResult";
 import { cn } from "@/shared/lib/cn";
 import { normalizePubkey } from "@/shared/lib/pubkey";
 import { UserAvatar } from "@/shared/ui/UserAvatar";
@@ -44,6 +49,7 @@ import { MessageActionBar } from "./MessageActionBar";
 import { MessageAgentOwner } from "./MessageAgentOwner";
 import { MessageAuthorText, MessageHeaderRow } from "./MessageHeader";
 import { MessageTimestamp } from "./MessageTimestamp";
+import { JobResultCard } from "./JobResultCard";
 import { WaveMessageAttachment } from "./WaveMessageAttachment";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/shared/ui/tooltip";
 
@@ -306,8 +312,64 @@ export const MessageRow = React.memo(
     const getTag = (name: string) =>
       message.tags?.find((tag) => tag[0] === name)?.[1];
 
+    const structuredJobResult =
+      message.kind === KIND_JOB_RESULT
+        ? parseJobResultContent(
+            message.body,
+            getJobResultRequestId(message.tags ?? []),
+          )
+        : null;
+
+    const renderStandardBody = () => {
+      const waveMessage = parseWaveMessageContent(message.body);
+      if (waveMessage) {
+        return (
+          <WaveMessageAttachment
+            channelId={channelId}
+            fallbackText={waveMessage.fallbackText}
+            huddleMemberPubkeys={huddleMemberPubkeys}
+            huddleMemberPubkeysPending={huddleMemberPubkeysPending}
+          />
+        );
+      }
+
+      return (
+        <Markdown
+          channelNames={channelNames}
+          className={cn(
+            "max-w-full text-sm",
+            emojiOnly &&
+              "text-4xl leading-tight [&_p]:leading-tight [&_img[data-custom-emoji]]:h-[1.45em] [&_img[data-custom-emoji]]:align-middle [&_button:has(img[data-custom-emoji])]:align-middle",
+          )}
+          // Only pass the author pubkey for agent-authored messages so
+          // config-nudge cards can authenticate the sender. Uses the
+          // raw event signer (signerPubkey), not a relay-delegated display
+          // author, because the agent itself must have signed the card.
+          configNudgeAuthorPubkey={getConfigNudgeAuthorPubkey(
+            message,
+            isKnownAgentPubkey,
+          )}
+          content={message.body}
+          customEmoji={customEmoji}
+          imetaByUrl={imetaByUrl}
+          agentMentionPubkeysByName={agentMentionPubkeysByName}
+          mentionNames={mentionNames}
+          mentionPubkeysByName={mentionPubkeysByName}
+          searchQuery={searchQuery}
+          snapshotSharedBy={snapshotSharedBy}
+          videoReviewContext={videoReviewContext}
+        />
+      );
+    };
+
     const renderBody = () => {
       switch (message.kind) {
+        case KIND_JOB_RESULT:
+          return structuredJobResult ? (
+            <JobResultCard result={structuredJobResult} />
+          ) : (
+            renderStandardBody()
+          );
         case KIND_STREAM_MESSAGE_DIFF:
           return (
             <React.Suspense
@@ -339,47 +401,7 @@ export const MessageRow = React.memo(
             />
           );
         default:
-          {
-            const waveMessage = parseWaveMessageContent(message.body);
-            if (waveMessage) {
-              return (
-                <WaveMessageAttachment
-                  channelId={channelId}
-                  fallbackText={waveMessage.fallbackText}
-                  huddleMemberPubkeys={huddleMemberPubkeys}
-                  huddleMemberPubkeysPending={huddleMemberPubkeysPending}
-                />
-              );
-            }
-          }
-
-          return (
-            <Markdown
-              channelNames={channelNames}
-              className={cn(
-                "max-w-full text-sm",
-                emojiOnly &&
-                  "text-4xl leading-tight [&_p]:leading-tight [&_img[data-custom-emoji]]:h-[1.45em] [&_img[data-custom-emoji]]:align-middle [&_button:has(img[data-custom-emoji])]:align-middle",
-              )}
-              // Only pass the author pubkey for agent-authored messages so
-              // config-nudge cards can authenticate the sender. Uses the
-              // raw event signer (signerPubkey), not a relay-delegated display
-              // author, because the agent itself must have signed the card.
-              configNudgeAuthorPubkey={getConfigNudgeAuthorPubkey(
-                message,
-                isKnownAgentPubkey,
-              )}
-              content={message.body}
-              customEmoji={customEmoji}
-              imetaByUrl={imetaByUrl}
-              agentMentionPubkeysByName={agentMentionPubkeysByName}
-              mentionNames={mentionNames}
-              mentionPubkeysByName={mentionPubkeysByName}
-              searchQuery={searchQuery}
-              snapshotSharedBy={snapshotSharedBy}
-              videoReviewContext={videoReviewContext}
-            />
-          );
+          return renderStandardBody();
       }
     };
 

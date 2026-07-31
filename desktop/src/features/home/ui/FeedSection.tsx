@@ -4,6 +4,10 @@ import {
   resolveUserLabel,
   type UserProfileLookup,
 } from "@/features/profile/lib/identity";
+import {
+  getJobResultFeedPresentation,
+  getJobResultRequestId,
+} from "@/features/messages/lib/jobResult";
 import type { FeedItem } from "@/shared/api/types";
 import {
   KIND_APPROVAL_REQUEST,
@@ -109,6 +113,23 @@ function feedContent(item: FeedItem) {
   return "No additional details were attached to this event.";
 }
 
+function feedPresentation(item: FeedItem) {
+  if (item.kind === KIND_JOB_RESULT) {
+    const jobResultPresentation = getJobResultFeedPresentation(
+      item.content,
+      getJobResultRequestId(item.tags),
+    );
+    if (jobResultPresentation) {
+      return jobResultPresentation;
+    }
+  }
+
+  return {
+    content: feedContent(item),
+    headline: feedHeadline(item),
+  };
+}
+
 type FeedSectionProps = {
   title: string;
   emptyTitle: string;
@@ -170,6 +191,7 @@ export function FeedSection({
               item.tags,
               profiles,
             );
+            const presentation = feedPresentation(item);
 
             return (
               <div
@@ -192,7 +214,7 @@ export function FeedSection({
                   <span
                     className={`text-sm font-medium ${isDone ? "line-through text-muted-foreground" : ""}`}
                   >
-                    {feedHeadline(item)}
+                    {presentation.headline}
                   </span>
                   <span className="inline-flex items-center gap-1 text-2xs text-muted-foreground">
                     <UserAvatar
@@ -227,7 +249,7 @@ export function FeedSection({
                 <div className="pointer-events-none relative mt-0.5 line-clamp-2">
                   <Markdown
                     className="max-w-none text-sm leading-snug text-muted-foreground"
-                    content={feedContent(item)}
+                    content={presentation.content}
                     mentionNames={mentionNames}
                     mentionPubkeysByName={mentionPubkeysByName}
                   />
