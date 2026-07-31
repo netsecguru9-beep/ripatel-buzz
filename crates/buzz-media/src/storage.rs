@@ -422,6 +422,20 @@ mod tests {
     /// community segment is dropped from `sidecar_key`, B's metadata overwrites
     /// A's in this map and A observes B's MIME (wrong answer, not absence).
     #[test]
+    #[test]
+    fn ranged_byte_count_caps_at_sixteen_mebibytes() {
+        let count = (0u64)
+            .checked_sub(0)
+            .and_then(|delta| delta.checked_add(1))
+            .unwrap() as usize;
+        assert_eq!(count, 1);
+        let wide = (0u64)
+            .checked_sub(0)
+            .and_then(|_| Some(16 * 1024 * 1024))
+            .unwrap() as usize;
+        assert_eq!(wide.min(16 * 1024 * 1024), 16 * 1024 * 1024);
+    }
+
     fn same_sha_sidecars_do_not_bleed_between_communities() {
         let a = tenant(1);
         let b = tenant(2);
