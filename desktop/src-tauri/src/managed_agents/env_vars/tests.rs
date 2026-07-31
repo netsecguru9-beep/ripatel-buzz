@@ -1,9 +1,10 @@
 use std::collections::BTreeMap;
 
 use super::{
-    display_invalid_key, is_derived_provider_model_key, is_reserved_env_key,
-    is_well_formed_env_key, merged_user_env, validate_user_env_keys,
-    DERIVED_PROVIDER_MODEL_ENV_KEYS, MAX_ENV_TOTAL_BYTES, MAX_ENV_VALUE_BYTES, RESERVED_ENV_KEYS,
+    display_invalid_key, goose_effective_provider, is_derived_provider_model_key,
+    is_reserved_env_key, is_well_formed_env_key, merged_user_env, runtime_credential_alias_env,
+    validate_user_env_keys, DERIVED_PROVIDER_MODEL_ENV_KEYS, MAX_ENV_TOTAL_BYTES,
+    MAX_ENV_VALUE_BYTES, RESERVED_ENV_KEYS,
 };
 
 fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -487,4 +488,86 @@ fn deploy_model_precedence_none_when_both_absent() {
 
     let effective = persona_model.clone().or(record_model.clone());
     assert_eq!(effective, None);
+}
+
+// ── goose credential alias ─────────────────────────────────────────
+
+#[test]
+fn credential_alias_maps_canonical_openai_key_for_goose() {
+    let env = map(&[("OPENAI_COMPAT_API_KEY", " sk-canonical ")]);
+    assert_eq!(
+        runtime_credential_alias_env(Some("goose"), Some("openai"), &env),
+        vec![("OPENAI_API_KEY", "sk-canonical".to_string())]
+    );
+}
+
+/// An explicit runtime-native key is the user's own override — never replace it.
+#[test]
+fn credential_alias_never_overwrites_explicit_runtime_native_key() {
+    let env = map(&[
+        ("OPENAI_COMPAT_API_KEY", "sk-canonical"),
+        ("OPENAI_API_KEY", "sk-explicit"),
+    ]);
+    assert!(runtime_credential_alias_env(Some("goose"), Some("openai"), &env).is_empty());
+}
+
+#[test]
+fn credential_alias_is_scoped_to_goose_and_openai() {
+    let env = map(&[("OPENAI_COMPAT_API_KEY", "sk-canonical")]);
+    for (runtime, provider) in [
+        (Some("buzz-agent"), Some("openai")),
+        (Some("codex"), Some("openai")),
+        // goose has no `openai-compat` provider — see the alias doc comment.
+        (Some("goose"), Some("openai-compat")),
+        (Some("goose"), Some("anthropic")),
+        (Some("goose"), None),
+    ] {
+        assert!(
+            runtime_credential_alias_env(runtime, provider, &env).is_empty(),
+            "{runtime:?}/{provider:?} must not be aliased"
+        );
+    }
+}
+
+#[test]
+fn credential_alias_needs_a_non_blank_canonical_key() {
+    for value in ["", "   "] {
+        let env = map(&[("OPENAI_COMPAT_API_KEY", value)]);
+        assert!(runtime_credential_alias_env(Some("goose"), Some("openai"), &env).is_empty());
+    }
+    assert!(
+        runtime_credential_alias_env(Some("goose"), Some("openai"), &BTreeMap::new()).is_empty()
+    );
+}
+
+// ── goose_effective_provider ───────────────────────────────────────
+
+/// The layered env is what the child sees, so it overrides the structured
+/// field in both directions — including switching an agent *away* from openai,
+/// where aliasing the key would leak it to another provider.
+#[test]
+fn goose_provider_prefers_layered_env_over_structured_field() {
+    let to_openai = map(&[("GOOSE_PROVIDER", "openai")]);
+    assert_eq!(
+        goose_effective_provider(&to_openai, Some("anthropic"), None),
+        Some("openai")
+    );
+
+    let away_from_openai = map(&[("GOOSE_PROVIDER", "anthropic")]);
+    assert_eq!(
+        goose_effective_provider(&away_from_openai, Some("openai"), None),
+        Some("anthropic")
+    );
+}
+
+/// Blank layers are not a provider, and a provider set only in goose's own
+/// `config.yaml` still counts.
+#[test]
+fn goose_provider_falls_through_blank_layers_to_the_config_file() {
+    let env = map(&[("GOOSE_PROVIDER", "  ")]);
+    assert_eq!(
+        goose_effective_provider(&env, Some(""), Some("openai")),
+        Some("openai")
+    );
+    assert_eq!(goose_effective_provider(&env, None, None), None);
 }

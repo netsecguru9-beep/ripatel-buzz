@@ -330,5 +330,64 @@ pub(crate) fn resolve_persona_env(
     Ok(persona.env_vars)
 }
 
+/// Buzz's canonical env key for a user-typed OpenAI-family API key, named for
+/// buzz-agent's contract and reused as the single UI secret field for every
+/// runtime.
+const CANONICAL_OPENAI_API_KEY: &str = "OPENAI_COMPAT_API_KEY";
+
+/// The provider the goose child will select: the layered user env wins, then
+/// Buzz's structured field, then goose's own `config.yaml`.
+///
+/// The structured field alone is not authoritative — Buzz derives
+/// `GOOSE_PROVIDER` from it, but a later env layer can override that in either
+/// direction, and with no layer set goose falls back to its config file.
+pub(crate) fn goose_effective_provider<'a>(
+    env: &'a BTreeMap<String, String>,
+    structured_provider: Option<&'a str>,
+    file_provider: Option<&'a str>,
+) -> Option<&'a str> {
+    [
+        env.get("GOOSE_PROVIDER").map(String::as_str),
+        structured_provider,
+        file_provider,
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .find(|value| !value.is_empty())
+}
+
+/// Translate Buzz's canonical provider credential into the env key the runtime
+/// actually reads: goose's openai provider reads `OPENAI_API_KEY`, so without
+/// this a goose agent on `provider: openai` calls the API with no bearer token.
+///
+/// Returns nothing when the agent already carries the runtime-native key, so an
+/// explicit value is never overwritten. `openai-compat` is not aliased: goose
+/// reaches those endpoints through `openai` plus `OPENAI_HOST`/`OPENAI_BASE_PATH`,
+/// which needs `OPENAI_COMPAT_BASE_URL` split into an origin and a path.
+pub(crate) fn runtime_credential_alias_env(
+    runtime_id: Option<&str>,
+    provider: Option<&str>,
+    env: &BTreeMap<String, String>,
+) -> Vec<(&'static str, String)> {
+    // buzz-agent defines the canonical names; claude and codex use CLI login.
+    if runtime_id != Some("goose") || provider.map(str::trim) != Some("openai") {
+        return Vec::new();
+    }
+
+    let non_blank = |key: &str| {
+        env.get(key)
+            .map(|value| value.trim())
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+    };
+    if non_blank("OPENAI_API_KEY").is_some() {
+        return Vec::new();
+    }
+    non_blank(CANONICAL_OPENAI_API_KEY)
+        .map(|key| vec![("OPENAI_API_KEY", key)])
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests;
