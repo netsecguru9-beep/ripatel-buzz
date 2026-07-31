@@ -87,3 +87,20 @@ test("adapter-outdated warning stays hint-free reinstall copy", () => {
   );
   assert.equal(warning, "Amp ACP adapter is outdated — reinstall to continue.");
 });
+
+test("cli-outdated warning requests a CLI update", () => {
+  const warning = runtimeAvailabilityWarning(
+    entry({ availability: "cli_outdated", label: "OpenClaw" }),
+  );
+  assert.equal(warning, "OpenClaw CLI is outdated — update to continue.");
+});
+
+test("unknown compatibility asks for another check, not an update", () => {
+  const warning = runtimeAvailabilityWarning(
+    entry({ availability: "compatibility_unknown", label: "OpenClaw" }),
+  );
+  assert.equal(
+    warning,
+    "OpenClaw couldn't be verified. Check again before starting it.",
+  );
+});

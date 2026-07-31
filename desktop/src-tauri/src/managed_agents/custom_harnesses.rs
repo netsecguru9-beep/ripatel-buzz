@@ -216,13 +216,12 @@ pub(crate) fn validate_harness_definition_pub(def: &HarnessDefinition) -> Result
 /// collides with a built-in or preset is rejected to prevent shadowing (e.g. a
 /// file called `cursor.json` hiding the pre-existing tier-2 preset).
 ///
-/// Derived at compile time from `PRESET_HARNESSES` (tier-2) plus the four
-/// tier-1 runtimes — no hand-maintained copy.  Adding a preset to
-/// `PRESET_HARNESSES` automatically reserves its ID without a separate edit.
+/// Derived from both compiled-in catalog tables, so adding a builtin or preset
+/// automatically reserves its ID without a separate edit.
 fn builtin_ids() -> impl Iterator<Item = &'static str> {
-    const TIER1: &[&str] = &["goose", "claude", "codex", "buzz-agent"];
+    let tier1 = crate::managed_agents::discovery::known_acp_runtime_ids();
     let tier2 = crate::managed_agents::discovery::preset_harness_ids();
-    TIER1.iter().copied().chain(tier2.iter().copied())
+    tier1.chain(tier2.iter().copied())
 }
 
 /// Return an error string if `id` conflicts with a built-in harness ID.
@@ -537,7 +536,7 @@ mod tests {
     #[test]
     fn builtin_ids_are_rejected() {
         // Tier-1 hard-coded IDs must always be reserved.
-        for id in &["goose", "claude", "codex", "buzz-agent"] {
+        for id in &["goose", "claude", "codex", "buzz-agent", "openclaw"] {
             assert!(check_id_collision(id).is_err(), "{id} should be rejected");
         }
         // Tier-2 preset IDs must also be reserved (derived from PRESET_HARNESSES).

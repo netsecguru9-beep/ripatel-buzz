@@ -7151,6 +7151,27 @@ async function handleDiscoverAcpRuntimes(
       login_hint: undefined,
     },
     {
+      id: "openclaw",
+      label: "OpenClaw",
+      avatar_url: "",
+      availability: "available",
+      command: "openclaw",
+      binary_path: "/usr/local/bin/openclaw",
+      default_args: ["acp"],
+      mcp_command: null,
+      install_hint:
+        "Buzz launches OpenClaw's self-contained ACP runtime. Install OpenClaw, then configure a model provider.",
+      install_instructions_url: "https://docs.openclaw.ai/install",
+      can_auto_install: true,
+      requires_external_cli: true,
+      underlying_cli_path: "/usr/local/bin/openclaw",
+      node_required: false,
+      auth_status: { status: "logged_out" },
+      source: "builtin",
+      login_hint:
+        "Run `openclaw acp --configure-model` to authenticate a provider and choose a model.",
+    },
+    {
       id: "buzz-agent",
       label: "Buzz Agent",
       avatar_url: "",

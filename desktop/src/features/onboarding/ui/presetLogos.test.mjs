@@ -17,7 +17,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { RUNTIME_MARKS } from "./HarnessMarks.tsx";
-import { PRESET_LOGOS } from "./RuntimeIcon.tsx";
+import { PRESET_LOGOS, RUNTIME_LOGOS } from "./RuntimeIcon.tsx";
 
 const desktopRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -79,6 +79,12 @@ test("PRESET_LOGOS has no entries for unknown presets", () => {
     [],
     `PRESET_LOGOS maps ids the backend does not emit as presets: ${unknown.join(", ")}`,
   );
+});
+
+test("OpenClaw has a bundled builtin logo", () => {
+  const logoPath = RUNTIME_LOGOS.openclaw;
+  assert.equal(logoPath, "/harness-logos/openclaw.svg");
+  assert.ok(existsSync(path.join(desktopRoot, "public", logoPath)));
 });
 
 test("codex ships no bundled mark or logo (vendor-removed OpenAI blossom)", () => {

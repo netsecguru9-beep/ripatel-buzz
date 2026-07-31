@@ -1,3 +1,12 @@
+/// Authentication probe contract for a known ACP runtime.
+#[derive(Clone, Copy)]
+pub(crate) struct RuntimeAuthProbe {
+    /// CLI args for probing authentication status. `args[0]` is the binary name.
+    pub args: &'static [&'static str],
+    /// Exit codes that mean the configured credentials are currently usable.
+    pub usable_exit_codes: &'static [i32],
+}
+
 /// Static capabilities and installation metadata for a known ACP runtime.
 pub(crate) struct KnownAcpRuntime {
     pub id: &'static str,
@@ -59,9 +68,15 @@ pub(crate) struct KnownAcpRuntime {
     /// Human-readable hint shown in Doctor when the runtime is available but not
     /// authenticated. `None` for runtimes that have no login step (goose, buzz-agent).
     pub login_hint: Option<&'static str>,
-    /// CLI args for probing authentication status. `args[0]` is the binary name;
-    /// the remainder are the subcommand. `None` for runtimes with no login step.
-    pub auth_probe_args: Option<&'static [&'static str]>,
+    /// Authentication status contract. `None` for runtimes with no login step.
+    pub auth_probe: Option<RuntimeAuthProbe>,
+    /// Args inserted between the runtime binary and ACP-provided args when the
+    /// runtime exposes terminal authentication through a subcommand.
+    pub terminal_auth_prefix_args: &'static [&'static str],
+    /// CLI args for proving that the installed runtime supports Buzz's required
+    /// hosting contract. Exit zero must emit the exact supported JSON contract;
+    /// other completed results are incompatible, while operational failures are unknown.
+    pub compatibility_probe_args: Option<&'static [&'static str]>,
 }
 
 impl KnownAcpRuntime {
@@ -120,5 +135,36 @@ mod tests {
         );
         assert!(codex.adapter_install_instructions_url.contains("codex-acp"));
         assert!(codex.cli_install_hint.contains("Codex CLI"));
+
+        let openclaw = known_acp_runtime_exact("openclaw").unwrap();
+        assert_eq!(
+            openclaw.cli_install_instructions_url,
+            "https://docs.openclaw.ai/install"
+        );
+        assert_eq!(
+            openclaw.auth_probe.map(|probe| probe.args),
+            Some(&["openclaw", "models", "status", "--check"][..])
+        );
+        assert_eq!(
+            openclaw.auth_probe.map(|probe| probe.usable_exit_codes),
+            Some(&[0, 2][..])
+        );
+        assert_eq!(openclaw.terminal_auth_prefix_args, &["acp"]);
+        assert_eq!(
+            openclaw.compatibility_probe_args,
+            Some(&["openclaw", "acp", "info"][..])
+        );
+        assert!(!openclaw.provider_locked);
+        assert!(openclaw
+            .cli_install_hint
+            .contains("self-contained ACP runtime"));
+        assert!(openclaw
+            .cli_install_commands
+            .iter()
+            .all(|command| command.starts_with("npm install -g ")));
+        assert!(openclaw
+            .cli_install_commands_windows
+            .iter()
+            .all(|command| command.starts_with("npm install -g ")));
     }
 }

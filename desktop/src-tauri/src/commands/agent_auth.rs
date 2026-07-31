@@ -223,7 +223,7 @@ fn is_claude_subscription_login(runtime_id: &str, method: &AcpAuthMethod) -> boo
 fn run_claude_subscription_login(runtime_id: &str, method: &AcpAuthMethod) -> Result<(), String> {
     let runtime = known_acp_runtime_exact(runtime_id)
         .ok_or_else(|| format!("unknown ACP runtime: {runtime_id}"))?;
-    let argv = adapter_terminal_argv(runtime.label, method, "")?;
+    let argv = adapter_terminal_argv(runtime.label, method, "", &[])?;
     let (command, args) = argv
         .split_first()
         .ok_or_else(|| "Claude login command is empty".to_string())?;
@@ -255,7 +255,12 @@ fn launch_terminal_auth(runtime_id: &str, method: &AcpAuthMethod) -> Result<(), 
         .find_map(|command| resolve_command(command).map(|path| (*command, path)))
         .ok_or_else(|| format!("{} ACP adapter is not installed", runtime.label))?;
     let fallback_command = adapter_command.1.display().to_string();
-    let argv = adapter_terminal_argv(runtime.label, method, &fallback_command)?;
+    let argv = adapter_terminal_argv(
+        runtime.label,
+        method,
+        &fallback_command,
+        runtime.terminal_auth_prefix_args,
+    )?;
     launch_visible_terminal(&argv)
 }
 
@@ -263,14 +268,20 @@ fn adapter_terminal_argv(
     runtime_label: &str,
     method: &AcpAuthMethod,
     fallback_command: &str,
+    fallback_prefix_args: &[&str],
 ) -> Result<Vec<String>, String> {
     let meta_command = terminal_auth_meta_command(method)?;
+    let fallback_args: Vec<String> = fallback_prefix_args
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .chain(method.args.iter().cloned())
+        .collect();
     let (command, args): (&str, &[String]) =
         match meta_command.as_deref().and_then(|argv| argv.split_first()) {
             Some((command, args)) => (command.as_str(), args),
             None => match method.command.split_first() {
                 Some((command, args)) => (command.as_str(), args),
-                None => (fallback_command, method.args.as_slice()),
+                None => (fallback_command, fallback_args.as_slice()),
             },
         };
 
@@ -644,7 +655,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            adapter_terminal_argv("Claude Code", &method, "unused").unwrap(),
+            adapter_terminal_argv("Claude Code", &method, "unused", &[]).unwrap(),
             vec![
                 "definitely-not-on-path-node".to_string(),
                 "/tmp/claude-cli.js".to_string(),
@@ -671,7 +682,7 @@ mod tests {
             meta: None,
         };
         assert_eq!(
-            adapter_terminal_argv("Claude Code", &method, "claude-agent-acp").unwrap(),
+            adapter_terminal_argv("Claude Code", &method, "claude-agent-acp", &[]).unwrap(),
             vec![
                 "definitely-not-on-path-buzz-test".to_string(),
                 "auth".to_string(),
@@ -698,7 +709,7 @@ mod tests {
             })),
         };
         assert_eq!(
-            adapter_terminal_argv("Claude Code", &method, "adapter-fallback").unwrap(),
+            adapter_terminal_argv("Claude Code", &method, "adapter-fallback", &[]).unwrap(),
             vec![
                 "definitely-not-on-path-meta".to_string(),
                 "auth".to_string(),
@@ -721,9 +732,42 @@ mod tests {
             meta: None,
         };
         assert_eq!(
-            adapter_terminal_argv("Claude Code", &method, "definitely-not-on-path-buzz-test")
-                .unwrap(),
+            adapter_terminal_argv(
+                "Claude Code",
+                &method,
+                "definitely-not-on-path-buzz-test",
+                &[],
+            )
+            .unwrap(),
             vec!["definitely-not-on-path-buzz-test".to_string()]
+        );
+    }
+
+    #[test]
+    fn terminal_argv_applies_runtime_prefix_to_acp_fallback() {
+        let _guard = crate::managed_agents::lock_path_mutex();
+        let method = AcpAuthMethod {
+            id: "openclaw-model-setup".into(),
+            name: "Configure OpenClaw model".into(),
+            description: None,
+            method_type: Some("terminal".into()),
+            args: vec!["--configure-model".into()],
+            command: vec![],
+            meta: None,
+        };
+        assert_eq!(
+            adapter_terminal_argv(
+                "OpenClaw",
+                &method,
+                "definitely-not-on-path-openclaw",
+                &["acp"],
+            )
+            .unwrap(),
+            vec![
+                "definitely-not-on-path-openclaw".to_string(),
+                "acp".to_string(),
+                "--configure-model".to_string(),
+            ]
         );
     }
 }
