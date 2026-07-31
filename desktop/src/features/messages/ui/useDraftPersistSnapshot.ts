@@ -44,6 +44,10 @@ type UseDraftPersistLifecycleParams = {
    * closure to capture the latest text before the effect fires.
    */
   syncComposerContentFromEditor: () => string;
+  /** Resolver for editor-only state that should not become authored content. */
+  draftContentResolverRef?: React.RefObject<{
+    resolveDraftContentForPersistence: (content: string) => string;
+  } | null>;
 };
 
 /**
@@ -85,6 +89,7 @@ export function useDraftPersistLifecycle({
   setSpoileredAttachmentUrls,
   spoileredAttachmentUrlsRef,
   syncComposerContentFromEditor,
+  draftContentResolverRef,
 }: UseDraftPersistLifecycleParams): void {
   const pendingImetaForPersistRef = React.useRef<ImetaMedia[]>([]);
   // Render-time update: keep the ref in sync with committed state so the
@@ -121,7 +126,11 @@ export function useDraftPersistLifecycle({
 
     return () => {
       if (effectiveDraftKey) {
-        const content = syncComposerContentFromEditor();
+        const editorContent = syncComposerContentFromEditor();
+        const content =
+          draftContentResolverRef?.current?.resolveDraftContentForPersistence(
+            editorContent,
+          ) ?? editorContent;
         persistDraft(
           effectiveDraftKey,
           content,
