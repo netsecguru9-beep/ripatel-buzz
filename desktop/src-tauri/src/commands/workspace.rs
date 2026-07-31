@@ -215,21 +215,37 @@ pub async fn apply_workspace(
     // Backfill this exact relay+owner scope only after the workspace has been
     // applied. Running at process boot would target the fallback relay and
     // collapse every community into one pending-event store.
-    match crate::managed_agents::retention::active_retention_scope(&restore_app, &state) {
-        Ok(scope) => {
+    //
+    // Force-claim BEFORE scope resolution: if resolution fails transiently,
+    // the stale Ready(old_path) latch must not survive — it would cause
+    // `flush_active_pending_events` to refuse every retry claim for the session.
+    // Dropping the claim on failure leaves the latch Unready so the flush loop
+    // can claim and run the full transition once scope resolution recovers.
+    //
+    // Both swap paths (apply_workspace and import_identity) route through
+    // `force_claim_and_resolve` so the claim-before-resolve ordering is a named
+    // production seam rather than an inline convention at each call site.
+    match crate::managed_agents::config_sync_readiness::force_claim_and_resolve(|| {
+        crate::managed_agents::retention::active_retention_scope(&restore_app, &state)
+    }) {
+        Ok((claim, scope)) => {
             // Adopt whatever the pre-scoping release left queued in the global
             // retention database BEFORE the scoped reconcile and flush run, so
             // stranded tombstones and archive requests publish on this boot
             // instead of being abandoned by the storage cutover.
             migrate_legacy_retention_into(&restore_app, &scope);
-            crate::event_sync::spawn_event_sync(
+            crate::event_sync::spawn_event_sync_with_held_claim(
                 restore_app.clone(),
                 scope.owner_keys,
                 scope.db_path,
+                claim,
             )
         }
         Err(error) => {
             eprintln!("buzz-desktop: scoped event-sync unavailable after workspace apply: {error}");
+            // force_claim_and_resolve already dropped the claim → latch is
+            // Unready; the flush loop will retry with the full transition once
+            // scope resolves.
         }
     }
 

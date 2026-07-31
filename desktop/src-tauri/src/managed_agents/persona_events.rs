@@ -239,11 +239,80 @@ pub async fn flush_pending_events(
 /// The scope snapshots its relay, owner keys, and database path together
 /// before network work starts. Switching communities during the flush cannot
 /// redirect rows from the old scope into the new relay.
+///
+/// # Readiness gate
+///
+/// Before taking a publish snapshot, this function checks the scope's
+/// single-flight readiness state:
+///
+/// - `Ready(path)` matching the active scope → flush proceeds.
+/// - `InProgress` → a reconcile+barrier is in-flight; skip this tick.
+/// - `Unready` → no barrier has claimed the slot; attempt to claim and spawn
+///   the full reconcile+barrier transition (`run_event_sync` + barrier),
+///   then skip this tick. The spawned task transitions to `Ready` or
+///   `Unready`; the next tick retries.
+///
+/// Running the FULL transition on `Unready` (not barrier-only) is load-bearing:
+/// if a previous reconcile leg failed the scope is left `Unready`, and
+/// certifying `Ready` via a barrier-only pass would skip the failed leg's disk
+/// edits entirely — a fail-forever loss for those coordinates this session.
 pub async fn flush_active_pending_events(
     app: &tauri::AppHandle,
     state: &AppState,
 ) -> Result<u32, String> {
+    use crate::managed_agents::config_sync_readiness::{self, ReadinessState};
+
     let scope = crate::managed_agents::retention::active_retention_scope(app, state)?;
+
+    match config_sync_readiness::readiness_state() {
+        Some(ReadinessState::Ready(ref path)) if *path == scope.db_path => {
+            // Scope is ready — fall through to flush.
+        }
+        Some(ReadinessState::InProgress) => {
+            // Reconcile+barrier is in-flight. Skip this tick; the owning
+            // task will transition to Ready (or Unready on error).
+            tracing::info!(
+                target: "buzz::config_sync",
+                db_path = %scope.db_path.display(),
+                "flush skipped: reconcile+barrier in progress for this scope"
+            );
+            return Ok(0);
+        }
+        _ => {
+            // Unready (or None if lock poisoned). Attempt to claim and spawn
+            // the FULL reconcile+barrier transition. A barrier-only retry is
+            // insufficient: if reconcile failed on the prior attempt, only
+            // the full transition re-queues the failed leg's disk edits.
+            // `claim_in_progress` is the CAS guard — if another caller raced
+            // us to the claim, the spawned task already covers this tick.
+            match config_sync_readiness::claim_in_progress() {
+                Some(claim) => {
+                    crate::event_sync::spawn_event_sync_with_held_claim(
+                        app.clone(),
+                        scope.owner_keys,
+                        scope.db_path.clone(),
+                        claim,
+                    );
+                }
+                None => {
+                    // Raced to InProgress by another caller; that task covers this.
+                    tracing::debug!(
+                        target: "buzz::config_sync",
+                        db_path = %scope.db_path.display(),
+                        "flush: claim lost to concurrent caller; skipping this tick"
+                    );
+                }
+            }
+
+            tracing::info!(
+                target: "buzz::config_sync",
+                db_path = %scope.db_path.display(),
+                "flush skipped: boot reconcile+barrier spawned for this scope"
+            );
+            return Ok(0);
+        }
+    }
+
     flush_pending_events_at(&scope.db_path, state, &scope.relay_url, &scope.owner_keys).await
 }
 
@@ -266,6 +335,14 @@ async fn flush_pending_events_at(
         get_pending_sync(&conn)?
     }; // connection dropped before any .await
 
+    // Test-only hook: called after the pending snapshot is taken but before
+    // any per-row publish. Tests use this to gate rows between snapshot and
+    // submit, exercising the pre-submit `publish_blocked` re-read.
+    #[cfg(test)]
+    if let Some(hook) = POST_SNAPSHOT_HOOK.with(|h| h.borrow().clone()) {
+        hook(db_path);
+    }
+
     let mut flushed = 0u32;
     let mut failed_tombstones: std::collections::HashSet<(String, String)> =
         std::collections::HashSet::new();
@@ -287,6 +364,13 @@ async fn flush_pending_events_at(
         };
         if current.created_at != row.created_at || current.content != row.content {
             continue; // superseded by a newer edit; that row publishes itself
+        }
+        // Re-read publish_blocked: the boot barrier may have set it between
+        // the pending snapshot above and this point (race between barrier and
+        // flush snapshot). A row that was unblocked when snapshotted but gated
+        // before submit must not publish.
+        if current.publish_blocked {
+            continue; // gated after snapshot; barrier will own this row
         }
 
         let event = nostr::Event::from_json(&current.raw_event)
@@ -522,4 +606,40 @@ pub fn preview_prospective_persona_snapshot(
     preview
 }
 #[cfg(test)]
+mod flush_barrier_tests;
+#[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+use std::cell::RefCell;
+
+#[cfg(test)]
+type PostSnapshotHookFn = dyn Fn(&std::path::Path) + Send + Sync;
+
+// Thread-local hook called between snapshot and per-row submit in
+// `flush_pending_events_at`. Set by tests to gate rows mid-flight and
+// verify the pre-submit `publish_blocked` re-read catches them.
+#[cfg(test)]
+thread_local! {
+    static POST_SNAPSHOT_HOOK: RefCell<Option<std::sync::Arc<PostSnapshotHookFn>>> =
+        const { RefCell::new(None) };
+}
+
+/// Register a post-snapshot hook for the current thread.
+///
+/// The hook is called with the DB path after `get_pending_sync` takes its
+/// snapshot but before any row's pre-submit re-read runs.
+#[cfg(test)]
+pub fn set_post_snapshot_hook(f: impl Fn(&std::path::Path) + Send + Sync + 'static) {
+    POST_SNAPSHOT_HOOK.with(|h| {
+        *h.borrow_mut() = Some(std::sync::Arc::new(f));
+    });
+}
+
+/// Clear the post-snapshot hook for the current thread.
+#[cfg(test)]
+pub fn clear_post_snapshot_hook() {
+    POST_SNAPSHOT_HOOK.with(|h| {
+        *h.borrow_mut() = None;
+    });
+}

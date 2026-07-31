@@ -27,32 +27,6 @@ use super::{
     ManagedAgentRecord,
 };
 use buzz_core_pkg::kind::KIND_MANAGED_AGENT;
-use nostr::JsonUtil;
-
-/// Reconcile `managed-agents.json` into kind:30177 events in the retention
-/// store. Boot-time entry point, called from `event_sync::run_event_sync`
-/// after the persona and team legs.
-pub(crate) fn reconcile_agents_to_events(
-    app: &tauri::AppHandle,
-    keys: &nostr::Keys,
-    db_path: &Path,
-) {
-    let Ok(base_dir) = super::managed_agents_base_dir(app) else {
-        return;
-    };
-
-    match reconcile_agents_in_dir_at(&base_dir, keys, db_path) {
-        Ok(0) => {}
-        Ok(reconciled) => {
-            eprintln!(
-                "buzz-desktop: agent-event-reconcile: {reconciled} agents reconciled to retention"
-            );
-        }
-        Err(e) => {
-            eprintln!("buzz-desktop: agent-event-reconcile: {e}");
-        }
-    }
-}
 
 /// Core reconcile logic, decoupled from the Tauri `AppHandle` for testing.
 ///
@@ -65,12 +39,9 @@ pub(crate) fn reconcile_agents_to_events(
 /// never churns `pending_sync`.
 ///
 /// Returns the number of agents (re)written to the retention store.
-#[cfg(test)]
-pub(crate) fn reconcile_agents_in_dir(base_dir: &Path, keys: &nostr::Keys) -> Result<u32, String> {
-    reconcile_agents_in_dir_at(base_dir, keys, &base_dir.join("retention.db"))
-}
-
-fn reconcile_agents_in_dir_at(
+/// Called from [`crate::event_sync::run_event_sync_impl`] (production) and
+/// from tests via [`reconcile_agents_in_dir`].
+pub(crate) fn reconcile_agents_in_dir_at(
     base_dir: &Path,
     keys: &nostr::Keys,
     db_path: &Path,
@@ -151,18 +122,22 @@ pub(crate) fn retain_agent_record(
 
     retain_event(
         conn,
-        &RetainedEvent {
-            kind: KIND_MANAGED_AGENT,
-            pubkey: owner_pubkey,
-            d_tag: record.pubkey.clone(),
-            content,
-            created_at: event.created_at.as_secs() as i64,
-            raw_event: event.as_json(),
-            pending_sync: true,
-        },
+        &RetainedEvent::pending(
+            KIND_MANAGED_AGENT,
+            owner_pubkey,
+            record.pubkey.clone(),
+            &event,
+        ),
     )
     .map_err(|e| format!("failed to retain '{}': {e}", record.name))?;
     Ok(true)
+}
+
+/// Convenience test wrapper: `reconcile_agents_in_dir_at` with the default
+/// retention db path (`base_dir/retention.db`).
+#[cfg(test)]
+pub(crate) fn reconcile_agents_in_dir(base_dir: &Path, keys: &nostr::Keys) -> Result<u32, String> {
+    reconcile_agents_in_dir_at(base_dir, keys, &base_dir.join("retention.db"))
 }
 
 #[cfg(test)]

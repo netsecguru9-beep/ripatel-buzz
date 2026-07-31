@@ -39,9 +39,9 @@ mod inbound_tests;
 ///
 /// The retention store decides whether the inbound event wins over a pending
 /// local edit (`retain_inbound_event`): `personas.json` is only patched when the
-/// retain reports [`InboundOutcome::Applied`], so an equal-second collision with
-/// a pending local edit leaves the local record — and its queued publish —
-/// untouched.
+/// retain reports [`InboundOutcome::Applied`], so an inbound event colliding
+/// with a pending local edit — at any timestamp, newer included — leaves the
+/// local record and its queued publish untouched.
 ///
 /// `arrival_relay_url` is the relay the calling subscription is bound to. The
 /// retention store this event belongs to is decided by the community that
@@ -78,7 +78,6 @@ fn reconcile_inbound_persona_event_blocking(
         team_events::team_content_from_event,
     };
     use buzz_core_pkg::kind::{KIND_DELETION, KIND_MANAGED_AGENT, KIND_PERSONA, KIND_TEAM};
-    use nostr::JsonUtil;
 
     let state = app.state::<AppState>();
     let event = parse_verified_inbound_event(&event_json)?;
@@ -133,17 +132,9 @@ fn reconcile_inbound_persona_event_blocking(
     let conn = open_retention_db(&scope.db_path)?;
     let outcome = retain_inbound_event(
         &conn,
-        &RetainedEvent {
-            kind,
-            pubkey: event.pubkey.to_hex(),
-            d_tag: d_tag.clone(),
-            content: event.content.to_string(),
-            created_at: event.created_at.as_secs() as i64,
-            raw_event: event.as_json(),
-            pending_sync: false,
-        },
+        &RetainedEvent::inbound(kind, event.pubkey.to_hex(), d_tag.clone(), &event),
     )?;
-    if outcome == InboundOutcome::Skipped {
+    if outcome != InboundOutcome::Applied {
         return Ok(());
     }
 
@@ -245,7 +236,6 @@ fn reconcile_inbound_tombstone(
         save_managed_agents, save_teams,
     };
     use buzz_core_pkg::kind::{KIND_DELETION, KIND_MANAGED_AGENT, KIND_PERSONA, KIND_TEAM};
-    use nostr::JsonUtil;
 
     let Some((target_kind, target_d_tag)) = parse_deletion_coordinate(event) else {
         return Ok(()); // no routable coordinate — nothing to delete
@@ -260,8 +250,9 @@ fn reconcile_inbound_tombstone(
         .map_err(|error| error.to_string())?;
 
     // Resolve against the retained tombstone row (keyed by the target
-    // coordinate, F2c) so a re-received tombstone or one older than a pending
-    // local edit is a no-op. Scoped to the arrival community, so a workspace
+    // coordinate, F2c) so a re-received tombstone, one that loses the ordering
+    // compare, or one landing on a pending tombstone of its own is a no-op.
+    // Scoped to the arrival community, so a workspace
     // switch since arrival drops the tombstone instead of retaining it — and
     // deleting a record — in the wrong community's store.
     let Some(scope) =
@@ -272,17 +263,14 @@ fn reconcile_inbound_tombstone(
     let conn = open_retention_db(&scope.db_path)?;
     let outcome = retain_inbound_event(
         &conn,
-        &RetainedEvent {
-            kind: KIND_DELETION,
-            pubkey: event.pubkey.to_hex(),
-            d_tag: tombstone_retention_d_tag(target_kind, &target_d_tag),
-            content: event.content.to_string(),
-            created_at: event.created_at.as_secs() as i64,
-            raw_event: event.as_json(),
-            pending_sync: false,
-        },
+        &RetainedEvent::inbound(
+            KIND_DELETION,
+            event.pubkey.to_hex(),
+            tombstone_retention_d_tag(target_kind, &target_d_tag),
+            event,
+        ),
     )?;
-    if outcome == InboundOutcome::Skipped {
+    if outcome != InboundOutcome::Applied {
         return Ok(());
     }
 

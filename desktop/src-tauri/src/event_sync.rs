@@ -13,30 +13,107 @@ use std::path::Path;
 /// `sync_team_personas` wrote in [`crate::migration::run_boot_migrations`]
 /// (see its `# Ordering` guard). Event signing needs the resolved owner keys,
 /// so this runs after identity resolution, not in the boot migrations.
-pub fn run_event_sync(app: &tauri::AppHandle, owner_keys: &nostr::Keys, db_path: &Path) {
-    migrate_personas_to_events(app, owner_keys, db_path);
-    migrate_teams_to_events(app, owner_keys, db_path);
-    crate::managed_agents::reconcile::reconcile_agents_to_events(app, owner_keys, db_path);
+///
+/// Returns `Err` if any reconcile leg fails. A failed leg means some
+/// coordinates were not written to the retention store; the caller must not
+/// certify the scope `Ready` — it stays `Unready` and the full transition
+/// (reconcile + barrier) runs again on the next flush retry.
+pub fn run_event_sync(
+    app: &tauri::AppHandle,
+    owner_keys: &nostr::Keys,
+    db_path: &Path,
+) -> Result<(), String> {
+    run_event_sync_impl(
+        || crate::managed_agents::managed_agents_base_dir(app),
+        owner_keys,
+        db_path,
+    )
 }
 
-/// Spawn the best-effort event reconcile off the synchronous Tauri setup path.
+/// Shared implementation entered through an injectable base-directory resolver.
 ///
-/// The owner keys are cloned before spawning so the task never touches the
-/// `AppState::keys` mutex. The reconcile itself is still synchronous JSON,
-/// SQLite, and signing work, so it runs on the blocking pool rather than an
-/// async worker.
-pub fn spawn_event_sync(
+/// Both the production entry ([`run_event_sync`]) and the test seam route
+/// through this function. The resolver closure is called ONCE; on `Err` the
+/// error propagates without running any reconcile leg — this is the single
+/// mutation point that protects against a swallowed base-directory failure.
+///
+/// Mutation-sensitive: replacing the `?` on the resolver call with a
+/// `let Ok(base_dir) = ... else { return Ok(()) }` swallow leaves any
+/// test that injects a failing resolver incorrectly green.
+pub(crate) fn run_event_sync_impl<F>(
+    base_dir_fn: F,
+    owner_keys: &nostr::Keys,
+    db_path: &Path,
+) -> Result<(), String>
+where
+    F: FnOnce() -> Result<std::path::PathBuf, String>,
+{
+    let base_dir = base_dir_fn()?;
+    migrate_personas_to_events_in_dir(&base_dir, owner_keys, db_path)?;
+    migrate_teams_to_events_in_dir(&base_dir, owner_keys, db_path)?;
+    crate::managed_agents::reconcile::reconcile_agents_in_dir_at(&base_dir, owner_keys, db_path)?;
+    Ok(())
+}
+
+/// Variant for workspace applies: spawn the reconcile+barrier with an
+/// already-held `InProgress` claim.
+///
+/// `apply_workspace` calls
+/// [`crate::managed_agents::config_sync_readiness::force_claim_in_progress`]
+/// **before** `migrate_legacy_retention_into` runs, then passes the claim
+/// here. The claim covers the entire sequence:
+///
+/// ```text
+/// force_claim_in_progress()  →  migrate_legacy_retention_into()
+///     →  spawn_event_sync_with_held_claim()  →  run_event_sync()
+///     →  run_boot_barrier_after_claim()  →  Ready / Unready
+/// ```
+///
+/// This closes the `Unready` window that previously existed between
+/// `mark_unready()` and `spawn_event_sync`'s inner `claim_in_progress`, during
+/// which the flush loop could win the CAS and certify readiness against the
+/// pre-migration, pre-reconcile database state.
+///
+/// The reconcile itself is still synchronous JSON, SQLite, and signing work,
+/// so it runs on the blocking pool rather than an async worker. The owner keys
+/// are cloned before spawning so the task never touches the `AppState::keys`
+/// mutex.
+pub fn spawn_event_sync_with_held_claim(
     app: tauri::AppHandle,
     owner_keys: nostr::Keys,
     db_path: std::path::PathBuf,
+    claim: crate::managed_agents::config_sync_readiness::ReadinessClaim,
 ) {
     tauri::async_runtime::spawn(async move {
-        if let Err(e) = tauri::async_runtime::spawn_blocking(move || {
-            run_event_sync(&app, &owner_keys, &db_path);
+        let barrier_app = app.clone();
+        let reconcile_result = tauri::async_runtime::spawn_blocking(move || {
+            run_event_sync(&app, &owner_keys, &db_path)
         })
-        .await
-        {
-            eprintln!("buzz-desktop: event-sync: spawn_blocking failed: {e}");
+        .await;
+
+        match reconcile_result {
+            Ok(Ok(())) => {
+                // Reconcile succeeded. InProgress is still held here — no
+                // mark_unready between reconcile and the barrier.
+                // run_boot_barrier_after_claim owns the transition to Ready or
+                // Unready without re-claiming.
+                crate::managed_agents::config_barrier::run_boot_barrier_after_claim(
+                    &barrier_app,
+                    claim,
+                )
+                .await;
+            }
+            Ok(Err(e)) => {
+                // A required reconcile leg failed. Drop the claim without
+                // completing — RAII resets to Unready (if still current gen),
+                // leaving the scope fail-closed for retry on the next flush tick.
+                eprintln!("buzz-desktop: event-sync: reconcile failed, not certifying Ready: {e}");
+                drop(claim);
+            }
+            Err(e) => {
+                eprintln!("buzz-desktop: event-sync: spawn_blocking failed: {e}");
+                drop(claim);
+            }
         }
     });
 }
@@ -61,22 +138,22 @@ pub fn spawn_event_sync(
 /// `pending_sync = 1` for later relay publish. Migration succeeds on local
 /// write, not relay acknowledgment. Every retained row is a real signed
 /// event — there is no placeholder path.
-pub fn migrate_personas_to_events(app: &tauri::AppHandle, keys: &nostr::Keys, db_path: &Path) {
-    use crate::managed_agents::managed_agents_base_dir;
-
-    let Ok(base_dir) = managed_agents_base_dir(app) else {
-        return;
-    };
-
-    match migrate_personas_in_dir_at(&base_dir, keys, db_path) {
-        Ok(0) => {}
+fn migrate_personas_to_events_in_dir(
+    base_dir: &Path,
+    keys: &nostr::Keys,
+    db_path: &Path,
+) -> Result<(), String> {
+    match migrate_personas_in_dir_at(base_dir, keys, db_path) {
+        Ok(0) => Ok(()),
         Ok(migrated) => {
             eprintln!(
                 "buzz-desktop: persona-event-migration: {migrated} personas migrated to retention"
             );
+            Ok(())
         }
         Err(e) => {
             eprintln!("buzz-desktop: persona-event-migration: {e}");
+            Err(e)
         }
     }
 }
@@ -186,17 +263,7 @@ fn migrate_personas_in_dir_at(
             continue;
         }
 
-        let retained = RetainedEvent {
-            kind: KIND_PERSONA,
-            pubkey: pubkey.clone(),
-            d_tag,
-            content: event_content,
-            // Safety: nostr timestamps are seconds and stay below i64::MAX
-            // until year 2262.
-            created_at: event.created_at.as_secs() as i64,
-            raw_event: event.as_json(),
-            pending_sync: true,
-        };
+        let retained = RetainedEvent::pending(KIND_PERSONA, pubkey.clone(), d_tag, &event);
 
         // The monotonic bump guarantees `created_at > head`, so the upsert's
         // `>=` guard always lands the UPDATE — `migrated` counts only real,
@@ -211,7 +278,7 @@ fn migrate_personas_in_dir_at(
 
 /// Reconcile `teams.json` into kind:30176 team events in the retention store.
 ///
-/// Mirrors [`migrate_personas_to_events`] for teams: it picks up team metadata
+/// Mirrors [`migrate_personas_to_events_in_dir`] for teams: it picks up team metadata
 /// edits (name/description/persona_ids) made on disk between launches and
 /// queues them for relay publish. Managed agents (kind:30177) are deliberately
 /// NOT reconciled here — they have no pack/dir source and are backfilled from
@@ -219,20 +286,20 @@ fn migrate_personas_in_dir_at(
 ///
 /// Must run after the persisted identity is resolved (it signs each event with
 /// the owner's keys).
-pub fn migrate_teams_to_events(app: &tauri::AppHandle, keys: &nostr::Keys, db_path: &Path) {
-    use crate::managed_agents::managed_agents_base_dir;
-
-    let Ok(base_dir) = managed_agents_base_dir(app) else {
-        return;
-    };
-
-    match migrate_teams_in_dir_at(&base_dir, keys, db_path) {
-        Ok(0) => {}
+fn migrate_teams_to_events_in_dir(
+    base_dir: &Path,
+    keys: &nostr::Keys,
+    db_path: &Path,
+) -> Result<(), String> {
+    match migrate_teams_in_dir_at(base_dir, keys, db_path) {
+        Ok(0) => Ok(()),
         Ok(migrated) => {
             eprintln!("buzz-desktop: team-event-migration: {migrated} teams migrated to retention");
+            Ok(())
         }
         Err(e) => {
             eprintln!("buzz-desktop: team-event-migration: {e}");
+            Err(e)
         }
     }
 }
@@ -259,7 +326,6 @@ fn migrate_teams_in_dir_at(
         TeamRecord,
     };
     use buzz_core_pkg::kind::KIND_TEAM;
-    use nostr::JsonUtil;
 
     let pubkey = keys.public_key().to_hex();
 
@@ -312,15 +378,7 @@ fn migrate_teams_in_dir_at(
             continue;
         }
 
-        let retained = RetainedEvent {
-            kind: KIND_TEAM,
-            pubkey: pubkey.clone(),
-            d_tag,
-            content: event_content,
-            created_at: event.created_at.as_secs() as i64,
-            raw_event: event.as_json(),
-            pending_sync: true,
-        };
+        let retained = RetainedEvent::pending(KIND_TEAM, pubkey.clone(), d_tag, &event);
 
         // Monotonic bump guarantees the upsert UPDATE lands — `migrated` counts
         // only real republishes.

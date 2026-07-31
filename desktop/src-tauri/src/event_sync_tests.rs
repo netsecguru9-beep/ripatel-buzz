@@ -299,3 +299,178 @@ fn migrate_teams_supersedes_future_dated_head() {
     assert_eq!(row.created_at, future + 1);
     assert!(row.pending_sync);
 }
+
+// ── Reconcile-retry: full transition reaches pending row and certifies Ready ──
+//
+// Pass-3 Fix 1 coverage: the flush loop's `Unready` arm now spawns the full
+// reconcile+barrier transition (not barrier-only). This test verifies the
+// invariant the fix must hold:
+//
+//   reconcile leg fails → scope stays `Unready` (claim dropped via RAII)
+//   retry → claim → reconcile runs → disk edit reaches a pending row
+//          → claim.complete → scope is `Ready`
+//
+// The test does not call `flush_active_pending_events` (needs AppHandle), but
+// exercises the same building-blocks in sequence:
+//   `claim_in_progress` → `migrate_personas_in_dir` → `claim.complete`
+// This is the exact sequence that `spawn_event_sync_with_held_claim` runs
+// (modulo the async wrapper), so the test validates the component contract.
+//
+// Concretely: a persona's disk edit must not be lost when reconcile fails on
+// the first attempt. The barrier-only retry path that preceded this fix would
+// certify `Ready` without re-queueing the edit, stranding it for the session.
+#[test]
+fn test_reconcile_failure_retry_with_full_transition_certifies_and_enqueues() {
+    use crate::managed_agents::{
+        config_sync_readiness::{self, ReadinessState},
+        retention::{get_retained_event, open_retention_db},
+    };
+    use buzz_core_pkg::kind::KIND_PERSONA;
+
+    config_sync_readiness::mark_unready();
+
+    let keys = nostr::Keys::generate();
+    let pubkey = keys.public_key().to_hex();
+    let base = tempfile::tempdir().unwrap();
+    let db_path = base.path().join("retention.db");
+    write_base_personas(base.path(), &one_persona());
+
+    // Step 1: first attempt — claim InProgress, reconcile "fails" (claim dropped
+    // via RAII before complete). Scope returns to Unready.
+    {
+        let claim = config_sync_readiness::claim_in_progress().expect("must claim from Unready");
+        // Simulated reconcile failure: drop without calling complete().
+        drop(claim);
+    }
+    assert_eq!(
+        config_sync_readiness::readiness_state(),
+        Some(ReadinessState::Unready),
+        "dropped claim (reconcile failure) must leave scope Unready"
+    );
+
+    // Step 2: retry — claim again, run the full reconcile, complete the claim.
+    // This is what the fixed flush-loop Unready arm now spawns.
+    {
+        let claim = config_sync_readiness::claim_in_progress()
+            .expect("Unready scope must allow a retry claim");
+
+        // Full reconcile (personas leg) — the disk edit is now queued.
+        let migrated = migrate_personas_in_dir_at(base.path(), &keys, &db_path).expect("reconcile");
+        assert_eq!(migrated, 1, "reconcile must queue the disk persona");
+
+        // Barrier phase (simulated: no relay in this unit test). In production
+        // this is `run_boot_barrier_after_claim`; here we just certify Ready
+        // to prove the claim path is wired correctly.
+        claim.complete(db_path.clone());
+    }
+
+    // Step 3: scope must be Ready and the disk edit must be pending.
+    assert!(
+        config_sync_readiness::is_ready_for(&db_path),
+        "retry claim.complete must transition scope to Ready"
+    );
+
+    let conn = open_retention_db(&db_path).expect("open db");
+    let row = get_retained_event(&conn, KIND_PERSONA, &pubkey, "code-reviewer")
+        .expect("db query")
+        .expect("row must exist after reconcile");
+    assert!(
+        row.pending_sync,
+        "disk edit must be pending after successful reconcile on retry"
+    );
+
+    config_sync_readiness::mark_unready(); // cleanup
+}
+
+// ── Base-dir failure propagates through run_event_sync ────────────────────────
+//
+// Thufir IMPORTANT#2 coverage: `run_event_sync` routes through the shared
+// `run_event_sync_impl` core, which propagates the base-dir resolver's `Err`
+// before any reconcile leg runs. The test injects a failing resolver directly
+// into `run_event_sync_impl` — the same function the production
+// `run_event_sync` delegates to — proving that a base-directory failure
+// returns `Err` and prevents certification.
+//
+// Mutation-sensitive: if `run_event_sync_impl`'s `base_dir_fn()?` is replaced
+// with `let Ok(base_dir) = base_dir_fn() else { return Ok(()) }`, the
+// injected `Err` is swallowed, `result.is_err()` below fails, and the test
+// catches the regression.
+//
+// Proves:
+//   1. `run_event_sync_impl` with a failing resolver returns `Err` — a real
+//      propagated failure, not a manual `drop(claim)`.
+//   2. The claim does NOT call `complete` — scope stays `Unready` via RAII.
+//   3. A subsequent full retry with a valid resolver enqueues the row and
+//      certifies `Ready`.
+#[test]
+fn test_base_dir_failure_propagates_through_run_event_sync() {
+    use crate::{
+        event_sync::run_event_sync_impl,
+        managed_agents::{
+            config_sync_readiness::{self, ReadinessState},
+            retention::{get_retained_event, open_retention_db},
+        },
+    };
+    use buzz_core_pkg::kind::KIND_PERSONA;
+
+    config_sync_readiness::mark_unready();
+
+    let keys = nostr::Keys::generate();
+    let pubkey = keys.public_key().to_hex();
+    let base = tempfile::tempdir().unwrap();
+    write_base_personas(base.path(), &one_persona());
+
+    let db_path = base.path().join("retention.db");
+
+    // Step 1: claim InProgress, run reconcile with a failing base-dir resolver.
+    // The failing resolver simulates `managed_agents_base_dir(app)` returning Err.
+    // The claim must NOT be completed (scope stays Unready via RAII drop).
+    {
+        let claim = config_sync_readiness::claim_in_progress().expect("must claim from Unready");
+
+        let result = run_event_sync_impl(
+            || Err::<std::path::PathBuf, String>("test-injected base-dir failure".to_string()),
+            &keys,
+            &db_path,
+        );
+        assert!(
+            result.is_err(),
+            "run_event_sync_impl with a failing base-dir resolver must return Err"
+        );
+
+        // Observe the error: claim drops here without complete() → Unready.
+        drop(claim);
+    }
+    assert_eq!(
+        config_sync_readiness::readiness_state(),
+        Some(ReadinessState::Unready),
+        "a base-dir failure must leave scope Unready (not Ready)"
+    );
+
+    // Step 2: retry — full transition with a valid resolver. The row must be queued.
+    {
+        let claim = config_sync_readiness::claim_in_progress()
+            .expect("Unready scope must allow retry claim");
+
+        let base_path = base.path().to_path_buf();
+        run_event_sync_impl(|| Ok(base_path), &keys, &db_path)
+            .expect("full retry with valid base-dir resolver must succeed");
+
+        claim.complete(db_path.clone());
+    }
+    assert!(
+        config_sync_readiness::is_ready_for(&db_path),
+        "full retry must certify Ready"
+    );
+
+    let conn = open_retention_db(&db_path).expect("open db");
+    let row = get_retained_event(&conn, KIND_PERSONA, &pubkey, "code-reviewer")
+        .expect("db query")
+        .expect("row must exist after successful retry");
+    assert!(
+        row.pending_sync,
+        "disk edit must be pending after successful full retry"
+    );
+
+    config_sync_readiness::mark_unready(); // cleanup
+}
