@@ -74,6 +74,7 @@ pub async fn create_persona(
             updated_at: now,
         };
         apply_persona_behavior(&mut persona, input.behavior)?;
+        crate::managed_agents::normalize_definition_access(&mut persona);
         personas.push(persona.clone());
         save_personas(&app, &personas)?;
         retain_persona_pending(&app, &state, &persona);

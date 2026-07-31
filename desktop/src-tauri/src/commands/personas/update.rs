@@ -129,6 +129,7 @@ pub(super) async fn update_persona_with<R: Send + 'static>(
                 persona.env_vars = env_vars;
             }
             apply_persona_behavior(persona, input.behavior)?;
+            crate::managed_agents::normalize_definition_access(persona);
             persona.updated_at = now_iso();
 
             let result = persona.clone();
