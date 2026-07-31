@@ -266,8 +266,7 @@ fn resolve_avatar(
             return (Some(data_url), None);
         }
     }
-    // Fall back to URL reference (caller provided a URL avatar or bytes were
-    // too large).
+    // Fall back to URL reference (caller provided a URL avatar or bytes were too large).
     let url_ref = record
         .avatar_url
         .as_deref()
@@ -511,6 +510,7 @@ mod tests {
             },
             start_on_app_launch: true,
             auto_restart_on_config_change: true,
+            resume_on_restart: true,
             runtime_pid: Some(12345), // MUST NOT appear
             backend: BackendKind::Provider {
                 // MUST NOT appear — carries a provider secret

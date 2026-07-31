@@ -397,13 +397,22 @@ export function UserProfilePanel({
     onOpenDm,
   });
 
+  // Open the instance-edit dialog when a managed instance exists; otherwise
+  // fall back to the definition editor for profiles that have a persona but
+  // no running (or stopped) instance yet. The instance dialog already handles
+  // linked agents correctly (inherited values, "edit linked definition" escape
+  // via `onEditLinkedPersona`), so the only case that still routes to the
+  // definition dialog is a definition-only profile where there is nothing to
+  // instance-edit yet.
   const handleEditAgent = React.useCallback(() => {
-    if (resolvedPersona) {
-      setPersonaDialogState(editPersonaDialogState(resolvedPersona));
+    if (managedAgent) {
+      setEditAgentOpen(true);
       return;
     }
-    setEditAgentOpen(true);
-  }, [resolvedPersona]);
+    if (resolvedPersona) {
+      setPersonaDialogState(editPersonaDialogState(resolvedPersona));
+    }
+  }, [managedAgent, resolvedPersona]);
 
   const { deleteManagedAgentRecord, deleteManagedAgentsForPersona } =
     useProfileAgentDeletion({
