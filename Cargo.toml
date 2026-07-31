@@ -28,6 +28,7 @@ members = [
     "crates/buzz-dev-mcp",
     "crates/buzz-voice",
     "examples/countdown-bot",
+    "examples/slack-connect-bridge",
 ]
 exclude = ["desktop/src-tauri"]
 resolver = "2"
