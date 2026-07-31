@@ -527,21 +527,16 @@ test("rehypeImageGallery: leaves a single trailing image in the text flow", () =
 //
 // This test renders real `<ReactMarkdown>` with the production transform
 // and asserts the link href survives to the rendered DOM. Mirrors the
-// `markdown.tsx` source — keep in sync if either changes.
+// `markdown.tsx` source — import the production transform so supported custom
+// schemes cannot drift between the test and the render path.
 
 import React from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import ReactMarkdown, { defaultUrlTransform } from "react-markdown";
+import ReactMarkdown from "react-markdown";
+import { nip19 } from "nostr-tools";
 
-import { isMessageLink } from "../../features/messages/lib/messageLink.ts";
 import remarkSpoilers from "../lib/remarkSpoilers.ts";
-
-function messageLinkUrlTransform(value, key) {
-  if (key === "href" && isMessageLink(value)) {
-    return value;
-  }
-  return defaultUrlTransform(value);
-}
+import { messageLinkUrlTransform } from "./markdown/utils.ts";
 
 function renderMarkdown(content) {
   return renderToStaticMarkup(
@@ -600,6 +595,34 @@ test("messageLinkUrlTransform: leaves non-message buzz:// schemes to default", (
     "[connect](buzz://connect?relay=wss://relay.example)",
   );
   assert.match(html, /href=""/);
+});
+
+test("messageLinkUrlTransform: preserves valid kind 30023 naddr href", () => {
+  const uri = `nostr:${nip19.naddrEncode({
+    identifier: "launch-brief",
+    kind: 30023,
+    pubkey: "1".repeat(64),
+  })}`;
+  const html = renderMarkdown(`[brief](${uri})`);
+  assert.match(html, new RegExp(`href="${uri}"`));
+});
+
+test("messageLinkUrlTransform: strips unsupported naddr kinds", () => {
+  const uri = `nostr:${nip19.naddrEncode({
+    identifier: "unsupported",
+    kind: 30024,
+    pubkey: "1".repeat(64),
+  })}`;
+  const html = renderMarkdown(`[unsupported](${uri})`);
+  assert.match(html, /href=""/);
+  assert.doesNotMatch(html, /href="nostr:naddr/);
+});
+
+test("messageLinkUrlTransform: strips secret-key nostr URIs", () => {
+  const uri = `nostr:${nip19.nsecEncode(new Uint8Array(32).fill(1))}`;
+  const html = renderMarkdown(`[secret](${uri})`);
+  assert.match(html, /href=""/);
+  assert.doesNotMatch(html, /href="nostr:nsec/);
 });
 
 test("remarkSpoilers: block delimiter spoilers expose a block prop to React", () => {

@@ -1,6 +1,7 @@
 import * as React from "react";
 import { defaultUrlTransform } from "react-markdown";
 
+import { isLongFormNaddr } from "@/features/long-form/lib/nostrAddress";
 import { isMessageLink } from "@/features/messages/lib/messageLink";
 
 export function useStableArray<T>(arr: T[]): T[] {
@@ -173,6 +174,9 @@ export function isInsideHiddenSpoiler(element: Element): boolean {
  */
 export function messageLinkUrlTransform(value: string, key: string): string {
   if (key === "href" && isMessageLink(value)) {
+    return value;
+  }
+  if (key === "href" && isLongFormNaddr(value)) {
     return value;
   }
   return defaultUrlTransform(value);
