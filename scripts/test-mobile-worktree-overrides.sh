@@ -63,7 +63,7 @@ out="$("$wt/scripts/mobile-worktree-overrides.sh")"
 ios="$wt/mobile/ios/Flutter/WorktreeOverrides.xcconfig"
 android="$wt/mobile/android/worktree.properties"
 [[ -f "$ios" && -f "$android" ]] || fail "worktree must write both override files"
-grep -q '^BUNDLE_IDENTIFIER = com\.buzz\.buzzMobile\.feature-work-1$' "$ios" \
+grep -q '^BUNDLE_IDENTIFIER = xyz\.block\.buzz\.dogfood\.mobile\.feature-work-1$' "$ios" \
   && pass "iOS bundle identifier keys to the sanitized worktree directory name" \
   || fail "iOS bundle identifier must key to the worktree dir, got: $(cat "$ios")"
 grep -q '^APP_DISPLAY_NAME = Buzz (Fix_Thing-2)$' "$ios" \
@@ -82,7 +82,7 @@ printf '%s' "$out" | grep -q 'Worktree Feature_Work-1' \
 # ── Branch switch in the same worktree: identity stable, label follows ───────
 git -C "$wt" checkout -q -b "another/branch-name"
 "$wt/scripts/mobile-worktree-overrides.sh" > /dev/null
-grep -q '^BUNDLE_IDENTIFIER = com\.buzz\.buzzMobile\.feature-work-1$' "$ios" \
+grep -q '^BUNDLE_IDENTIFIER = xyz\.block\.buzz\.dogfood\.mobile\.feature-work-1$' "$ios" \
   && grep -q '^applicationIdSuffix=\.feature_work_1$' "$android" \
   && pass "branch switch keeps the install identity stable (per worktree)" \
   || fail "install identity must not change on branch switch"
@@ -122,10 +122,15 @@ grep -q '^applicationIdSuffix=\.w_2fast$' "$wt2/mobile/android/worktree.properti
 # ── Tracked build files: overrides are debug-only, release stays production ──
 debug_xcconfig="$repo_root/mobile/ios/Flutter/Debug.xcconfig"
 release_xcconfig="$repo_root/mobile/ios/Flutter/Release.xcconfig"
+pbxproj="$repo_root/mobile/ios/Runner.xcodeproj/project.pbxproj"
+runner_entitlements="$repo_root/mobile/ios/Runner/Runner.entitlements"
 gradle="$repo_root/mobile/android/app/build.gradle.kts"
 manifest="$repo_root/mobile/android/app/src/main/AndroidManifest.xml"
 plist="$repo_root/mobile/ios/Runner/Info.plist"
 
+grep -q '^BUNDLE_IDENTIFIER = xyz\.block\.buzz\.dogfood\.mobile$' "$debug_xcconfig" \
+  && pass "Debug.xcconfig defaults to the dogfood bundle identifier" \
+  || fail "Debug.xcconfig must default to xyz.block.buzz.dogfood.mobile"
 grep -q 'WorktreeOverrides.xcconfig' "$debug_xcconfig" \
   && pass "Debug.xcconfig includes WorktreeOverrides" \
   || fail "Debug.xcconfig must include WorktreeOverrides.xcconfig"
@@ -136,15 +141,107 @@ if [[ -n "$worktree_line" && -n "$app_line" && "$worktree_line" -lt "$app_line" 
 else
   fail "Debug.xcconfig must include AppOverrides.xcconfig after WorktreeOverrides.xcconfig"
 fi
+grep -q '^ios_prefix="xyz.block.buzz.dogfood.mobile\."$' "$clean_script" \
+  && pass "cleanup targets the iOS dogfood worktree prefix" \
+  || fail "cleanup must share the iOS dogfood prefix used by worktree overrides"
+
 grep -q 'WorktreeOverrides' "$release_xcconfig" \
   && fail "Release.xcconfig must not include WorktreeOverrides.xcconfig" \
   || pass "Release.xcconfig does not include WorktreeOverrides"
-grep -q '^BUNDLE_IDENTIFIER = com\.buzz\.buzzMobile$' "$release_xcconfig" \
+grep -q '^BUNDLE_IDENTIFIER = xyz\.block\.buzz\.mobile$' "$release_xcconfig" \
   && pass "Release.xcconfig keeps the production bundle identifier" \
-  || fail "Release.xcconfig must keep BUNDLE_IDENTIFIER = com.buzz.buzzMobile"
+  || fail "Release.xcconfig must keep BUNDLE_IDENTIFIER = xyz.block.buzz.mobile"
 grep -q '^APP_DISPLAY_NAME = Buzz$' "$release_xcconfig" \
   && pass "Release.xcconfig keeps the production display name" \
   || fail "Release.xcconfig must keep APP_DISPLAY_NAME = Buzz"
+# Split the retired identifiers so the regression test does not match itself.
+retired_bundle_id='com.buzz.buzz'"Mobile"
+if git -C "$repo_root" grep -q -F "$retired_bundle_id"; then
+  fail "tracked files must not retain the retired iOS bundle identifier"
+else
+  pass "tracked files do not retain the retired iOS bundle identifier"
+fi
+grep -q '<key>com.apple.developer.devicecheck.appattest-environment</key>' "$runner_entitlements" \
+  && pass "Runner uses the App Attest entitlement key accepted by Apple" \
+  || fail "Runner must use com.apple.developer.devicecheck.appattest-environment"
+retired_entitlement_key='com.apple.developer.app-attest.'"environment"
+if grep -q "$retired_entitlement_key" "$runner_entitlements"; then
+  fail "Runner must not retain the invalid App Attest entitlement key"
+else
+  pass "Runner omits the invalid App Attest entitlement key"
+fi
+signing_map=$(awk '
+  NR == FNR {
+    if (/Build configuration list for PBXNativeTarget "/) {
+      split($0, fields, "\"")
+      target = fields[2]
+      in_target_list = 1
+      next
+    }
+    if (in_target_list && /buildConfigurations = \(/) {
+      in_configurations = 1
+      next
+    }
+    if (in_configurations && /\);/) {
+      in_configurations = 0
+      in_target_list = 0
+      next
+    }
+    if (in_configurations && /\/\* (Debug|Release|Profile) \*\//) {
+      targets[$1] = target
+    }
+    next
+  }
+
+  !in_build_configuration && /\/\* (Debug|Release|Profile) \*\/ = \{/ {
+    in_build_configuration = 1
+    configuration_id = $1
+    configuration = $3
+    base_configuration = "NONE"
+    team = ""
+    entitlements = "NONE"
+    depth = 0
+  }
+
+  in_build_configuration {
+    if (/baseConfigurationReference =/) {
+      base_configuration = $0
+      sub(/^.*\/\* /, "", base_configuration)
+      sub(/ \*\/.*$/, "", base_configuration)
+    }
+    if (/DEVELOPMENT_TEAM =/) {
+      team = $0
+      sub(/^.*= */, "", team)
+      sub(/;.*/, "", team)
+    }
+    if (/CODE_SIGN_ENTITLEMENTS =/) {
+      entitlements = $0
+      sub(/^.*= */, "", entitlements)
+      sub(/;.*/, "", entitlements)
+    }
+
+    depth += gsub(/\{/, "{") - gsub(/\}/, "}")
+    if (depth == 0) {
+      if (team != "") {
+        target_name = configuration_id in targets ? targets[configuration_id] : "UNMAPPED:" configuration_id
+        print target_name, configuration, base_configuration, team, entitlements
+      }
+      in_build_configuration = 0
+    }
+  }
+' "$pbxproj" "$pbxproj" | sort)
+expected_signing_map=$(printf '%s\n' \
+  'NotificationService Debug Debug.xcconfig JMTDPW9CG3 NotificationService/NotificationService.entitlements' \
+  'NotificationService Profile Release.xcconfig EYF346PHUG NotificationService/NotificationService.entitlements' \
+  'NotificationService Release Release.xcconfig EYF346PHUG NotificationService/NotificationService.entitlements' \
+  'Runner Debug Debug.xcconfig JMTDPW9CG3 Runner/Runner.entitlements' \
+  'Runner Profile Release.xcconfig EYF346PHUG Runner/Runner.entitlements' \
+  'Runner Release Release.xcconfig EYF346PHUG Runner/Runner.entitlements')
+if [[ "$signing_map" == "$expected_signing_map" ]]; then
+  pass "Runner and NotificationService signing settings match each build configuration"
+else
+  fail "unexpected iOS signing map: $signing_map"
+fi
 grep -q '<string>$(APP_DISPLAY_NAME)</string>' "$plist" \
   && pass "Info.plist display name resolves from build settings" \
   || fail "Info.plist CFBundleDisplayName must be \$(APP_DISPLAY_NAME)"
