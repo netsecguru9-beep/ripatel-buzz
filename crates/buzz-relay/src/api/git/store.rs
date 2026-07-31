@@ -495,12 +495,13 @@ impl GitStore {
                 headers.insert(axum::http::header::IF_NONE_MATCH, "*".parse().unwrap());
             }
             Precond::IfMatch(ETag(tag)) => {
+                let unquoted = tag.trim_matches('"');
                 headers.insert(
                     axum::http::header::IF_MATCH,
-                    tag.parse().map_err(|_| {
+                    unquoted.parse().map_err(|_| {
                         StoreError::Backend(S3Error::HttpFailWithBody(
                             400,
-                            format!("invalid etag {tag}"),
+                            format!("invalid etag {unquoted}"),
                         ))
                     })?,
                 );
