@@ -467,6 +467,15 @@ impl Drop for AgentHarness {
 
 impl AgentHarness {
     async fn spawn_provider(provider: &str, base_url: &str, model: &str) -> Self {
+        Self::spawn_provider_with_max_sessions(provider, base_url, model, 1).await
+    }
+
+    async fn spawn_provider_with_max_sessions(
+        provider: &str,
+        base_url: &str,
+        model: &str,
+        max_sessions: usize,
+    ) -> Self {
         let bin = env!("CARGO_BIN_EXE_buzz-agent");
         let mut cmd = tokio::process::Command::new(bin);
         cmd.env("BUZZ_AGENT_PROVIDER", provider)
@@ -476,6 +485,7 @@ impl AgentHarness {
             .env("BUZZ_AGENT_LLM_TIMEOUT_SECS", "5")
             .env("BUZZ_AGENT_TOOL_TIMEOUT_SECS", "5")
             .env("BUZZ_AGENT_MAX_ROUNDS", "2")
+            .env("BUZZ_AGENT_MAX_SESSIONS", max_sessions.to_string())
             .env("BUZZ_AGENT_MCP_INIT_TIMEOUT_SECS", "2")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -937,4 +947,154 @@ async fn session_set_model_empty_model_id_returns_error() {
         msg.contains("modelId"),
         "error message must mention modelId, got: {msg}"
     );
+}
+
+#[tokio::test]
+async fn model_discovery_surfaces_rejected_static_token_as_auth_failure() {
+    use axum::http::StatusCode;
+    use buzz_agent::config::{Config, Provider};
+    use buzz_agent::discover_databricks_models;
+
+    let requests = Arc::new(AtomicU64::new(0));
+    let requests_for_route = requests.clone();
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api/ai-gateway/v2/endpoints",
+        get(move || {
+            let requests = requests_for_route.clone();
+            async move {
+                requests.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::UNAUTHORIZED, "rejected bearer rejected")
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let cfg = Config::for_discovery(Provider::DatabricksV2, "rejected".into(), host);
+    let error = discover_databricks_models(&cfg).await.unwrap_err();
+
+    assert!(
+        error.to_string().starts_with("llm auth:"),
+        "401 must retain auth semantics: {error}"
+    );
+    assert!(
+        !error.to_string().contains("rejected bearer"),
+        "auth errors must not propagate provider bodies that may echo credentials: {error}"
+    );
+    assert_eq!(
+        requests.load(Ordering::SeqCst),
+        1,
+        "a static token cannot refresh, so discovery must not issue a duplicate request"
+    );
+}
+
+#[tokio::test]
+async fn non_auth_discovery_failure_uses_configured_model_without_caching_fallback() {
+    use axum::http::StatusCode;
+
+    let attempts = Arc::new(AtomicU64::new(0));
+    let attempts_for_route = attempts.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api/ai-gateway/v2/endpoints",
+        get(move || {
+            let attempts = attempts_for_route.clone();
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                (StatusCode::SERVICE_UNAVAILABLE, "catalog unavailable")
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let configured_model = "  configured-model  ";
+    let normalized_configured_model = configured_model.trim();
+    let mut h =
+        AgentHarness::spawn_provider_with_max_sessions("databricks_v2", &host, configured_model, 2)
+            .await;
+    let initialize = h
+        .send(
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
+    assert!(h.recv_for(initialize).await.get("result").is_some());
+
+    for expected_attempts in 1..=2 {
+        let request = h
+            .send("session/new", json!({ "cwd": "/tmp", "mcpServers": [] }))
+            .await;
+        let response = h.recv_for(request).await;
+        assert!(
+            response["result"]["sessionId"].is_string(),
+            "non-auth catalog failure blocked session creation: {response}"
+        );
+        assert_eq!(
+            response["result"]["models"]["availableModels"],
+            json!([{"modelId": normalized_configured_model, "name": normalized_configured_model}])
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), expected_attempts);
+    }
+}
+
+#[tokio::test]
+async fn failed_discovery_does_not_consume_session_capacity() {
+    use axum::http::StatusCode;
+
+    let attempts = Arc::new(AtomicU64::new(0));
+    let attempts_for_route = attempts.clone();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let app = Router::new().route(
+        "/api/ai-gateway/v2/endpoints",
+        get(move || {
+            let attempts = attempts_for_route.clone();
+            async move {
+                if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err((StatusCode::UNAUTHORIZED, "rejected"))
+                } else {
+                    Ok(Json(json!({
+                        "endpoints": [{"name": "discovered-model"}],
+                        "next_page_token": null,
+                    })))
+                }
+            }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let mut h = AgentHarness::spawn_provider("databricks_v2", &host, "discovered-model").await;
+    let initialize = h
+        .send(
+            "initialize",
+            json!({ "protocolVersion": 1, "clientCapabilities": {} }),
+        )
+        .await;
+    assert!(h.recv_for(initialize).await.get("result").is_some());
+
+    let failed = h
+        .send("session/new", json!({ "cwd": "/tmp", "mcpServers": [] }))
+        .await;
+    let failed_response = h.recv_for(failed).await;
+    assert!(failed_response.get("error").is_some(), "{failed_response}");
+
+    let retry = h
+        .send("session/new", json!({ "cwd": "/tmp", "mcpServers": [] }))
+        .await;
+    let retry_response = h.recv_for(retry).await;
+    assert!(
+        retry_response["result"]["sessionId"].is_string(),
+        "failed discovery consumed the sole session slot: {retry_response}"
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
 }
