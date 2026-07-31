@@ -227,6 +227,13 @@ pub struct PromptResult {
     pub outcome: PromptOutcome,
     /// Present on failure in Queue mode, for requeue.
     pub batch: Option<FlushBatch>,
+    /// The turn's [`crate::acp::AcpClient::turn_output_epoch`] at termination.
+    ///
+    /// Read by the main loop to settle any events a native steer delivered
+    /// into this turn: one that arrived at an epoch the turn never advanced
+    /// past was never answered. See
+    /// [`crate::queue::EventQueue::settle_turn_steers`].
+    pub final_output_epoch: u64,
 }
 
 /// Whether the prompt came from a channel event or a heartbeat.
@@ -393,9 +400,17 @@ pub enum SteerError {
 #[derive(Debug)]
 pub enum SteerAck {
     /// The agent returned a successful response to the steer request.
-    /// The main loop must drop the withheld event (`remove_event`) — it
-    /// has been delivered via the non-cancelling path.
-    Success,
+    /// The main loop must move the withheld event into the delivered-steer
+    /// ledger — it has reached the agent via the non-cancelling path, so
+    /// normal dispatch must not redeliver it, but whether the agent actually
+    /// *answered* it is not known until the turn ends.
+    ///
+    /// `output_epoch` is [`crate::acp::AcpClient::turn_output_epoch`] read at
+    /// the moment the steer was accepted. Comparing it against the turn's
+    /// final epoch is what distinguishes an answered injection from one the
+    /// agent swallowed: equal readings mean the agent produced nothing at all
+    /// after the event was delivered.
+    Success { output_epoch: u64 },
     /// The steer was attempted but failed. Delivery state for the
     /// underlying message is unknown after prompt completion; the main
     /// loop must release the withheld event and fall back to the
@@ -820,6 +835,29 @@ const CONTROL_CANCEL_GRACE: Duration = Duration::from_secs(5);
 /// Timeout for permission-mode requests (`session/set_config_option` with `configId: "mode"`).
 const PERMISSION_MODE_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Reported by [`is_dead_turn`] as an [`AcpError::AgentError`]. The
+/// application-class variant is deliberate: the stdio pipe is intact and the
+/// agent answered normally, so `handle_prompt_result` must return the process
+/// to the pool rather than respawn it against the crash circuit. Phrased as a
+/// reason clause because the retries-exhausted notice renders it inside one
+/// (`"I couldn't process the last request after multiple retries (…)"`, via
+/// the error's `Display`).
+const DEAD_TURN_MESSAGE: &str = "the agent finished without producing a response";
+
+/// Code carried by the [`DEAD_TURN_MESSAGE`] error. `-32000` is the JSON-RPC
+/// implementation-defined server-error code the ACP agents already use for
+/// application faults; it is surfaced to the observer feed as `code`.
+const DEAD_TURN_CODE: i64 = -32000;
+
+/// The failure a dead turn is reported as. See [`DEAD_TURN_MESSAGE`] for why
+/// this is application-class rather than [`AcpError::Protocol`].
+pub(crate) fn dead_turn_error() -> AcpError {
+    AcpError::AgentError {
+        code: DEAD_TURN_CODE,
+        message: DEAD_TURN_MESSAGE.to_string(),
+    }
+}
+
 /// Placeholder [`fetch_channel_info`] substitutes when a channel's metadata
 /// event carries no `name` tag. Not a real channel name — consumers that need
 /// an identifying name must treat it as absent.
@@ -924,7 +962,7 @@ async fn create_session_and_apply_model(
                 Err(AcpError::AgentError { code: -32601, .. }) => {
                     agent.goose_system_prompt_supported = Some(false);
                     tracing::warn!(
-                        target: "pool::session",
+                        target: "buzz_acp::pool::session",
                         "Goose does not support its system-prompt extension; using user-message framing"
                     );
                 }
@@ -952,7 +990,7 @@ async fn create_session_and_apply_model(
             }
             None => {
                 tracing::warn!(
-                    target: "pool::model",
+                    target: "buzz_acp::pool::model",
                     "desired model {desired} not found in agent's available models — proceeding with agent default"
                 );
                 // Surface the miss so the desktop ModelPicker can reject a live
@@ -1043,7 +1081,7 @@ async fn apply_model_switch(
     match result {
         Ok(Ok(_)) => {
             tracing::info!(
-                target: "pool::model",
+                target: "buzz_acp::pool::model",
                 "applied model {desired} via {method_label} on session {session_id}"
             );
         }
@@ -1055,7 +1093,7 @@ async fn apply_model_switch(
         | Ok(Err(e @ AcpError::Protocol(_)))
         | Ok(Err(e @ AcpError::AgentExited)) => {
             tracing::error!(
-                target: "pool::model",
+                target: "buzz_acp::pool::model",
                 "fatal error setting model {desired} via {method_label}: {e}"
             );
             return Err(e);
@@ -1063,7 +1101,7 @@ async fn apply_model_switch(
         // Application-level errors (Json, etc.) — agent is fine, just uses default model.
         Ok(Err(e)) => {
             tracing::warn!(
-                target: "pool::model",
+                target: "buzz_acp::pool::model",
                 "failed to set model {desired} via {method_label}: {e} — proceeding with agent default"
             );
         }
@@ -1071,7 +1109,7 @@ async fn apply_model_switch(
             // Outer timeout fired — the inner send_request may have left the
             // stream in an unknown state. Treat as transport error.
             tracing::error!(
-                target: "pool::model",
+                target: "buzz_acp::pool::model",
                 "model set via {method_label} timed out ({MODEL_SWITCH_TIMEOUT:?}) — treating as fatal"
             );
             return Err(AcpError::Timeout(MODEL_SWITCH_TIMEOUT));
@@ -1119,7 +1157,7 @@ async fn apply_permission_mode(
     match result {
         Ok(Ok(_)) => {
             tracing::info!(
-                target: "pool::permission",
+                target: "buzz_acp::pool::permission",
                 "applied permission mode {wire:?} on session {session_id}"
             );
         }
@@ -1131,7 +1169,7 @@ async fn apply_permission_mode(
         | Ok(Err(e @ AcpError::Protocol(_)))
         | Ok(Err(e @ AcpError::AgentExited)) => {
             tracing::error!(
-                target: "pool::permission",
+                target: "buzz_acp::pool::permission",
                 "fatal error setting permission mode {wire:?}: {e}"
             );
             return Err(e);
@@ -1139,14 +1177,14 @@ async fn apply_permission_mode(
         // Application-level errors — agent is fine, just uses default permission mode.
         Ok(Err(e)) => {
             tracing::warn!(
-                target: "pool::permission",
+                target: "buzz_acp::pool::permission",
                 "failed to set permission mode {wire:?}: {e} — falling back to per-tool auto-approval"
             );
         }
         Err(_) => {
             // Outer timeout fired — stream may be in unknown state.
             tracing::error!(
-                target: "pool::permission",
+                target: "buzz_acp::pool::permission",
                 "permission mode set timed out ({PERMISSION_MODE_TIMEOUT:?}) — treating as fatal"
             );
             return Err(AcpError::Timeout(PERMISSION_MODE_TIMEOUT));
@@ -1316,12 +1354,18 @@ fn send_prompt_result(
     batch: Option<FlushBatch>,
 ) {
     agent.acp.clear_steer_rx();
+    // Read the epoch here rather than at each call site: this is the one
+    // funnel every terminal path goes through, so the reading is guaranteed to
+    // be the turn's final one and can never drift out of sync with the outcome
+    // it accompanies.
+    let final_output_epoch = agent.acp.turn_output_epoch();
     let _ = result_tx.send(PromptResult {
         agent,
         source,
         turn_id: turn_id.to_owned(),
         outcome,
         batch,
+        final_output_epoch,
     });
 }
 
@@ -1468,7 +1512,7 @@ pub async fn run_prompt_task(
                     Ok(s) => s,
                     Err(_) => {
                         tracing::warn!(
-                            target: "engram::core",
+                            target: "buzz_acp::engram::core",
                             channel = %cid,
                             timeout_ms = CORE_FETCH_TIMEOUT.as_millis() as u64,
                             "core fetch timed out — emitting no section"
@@ -1478,7 +1522,7 @@ pub async fn run_prompt_task(
                 };
                 if let Some(rendered) = section {
                     tracing::info!(
-                        target: "engram::core",
+                        target: "buzz_acp::engram::core",
                         channel = %cid,
                         section_len = rendered.len(),
                         "injected NIP-AE core section into system prompt"
@@ -1562,7 +1606,7 @@ pub async fn run_prompt_task(
                 {
                     Ok(sid) => {
                         tracing::info!(
-                            target: "pool::session",
+                            target: "buzz_acp::pool::session",
                             "created session {sid} for channel {cid}"
                         );
                         agent.state.sessions.insert(*cid, sid.clone());
@@ -1607,7 +1651,7 @@ pub async fn run_prompt_task(
                 match create_session_and_apply_model(&mut agent, &ctx, None, None, None).await {
                     Ok(sid) => {
                         tracing::info!(
-                            target: "pool::session",
+                            target: "buzz_acp::pool::session",
                             "created heartbeat session {sid} for agent {}",
                             agent.index
                         );
@@ -1662,7 +1706,7 @@ pub async fn run_prompt_task(
         if let (PromptSource::Channel(cid), Some(ref initial_msg)) = (&source, &ctx.initial_message)
         {
             tracing::info!(
-                target: "pool::session",
+                target: "buzz_acp::pool::session",
                 "sending initial_message to session {session_id} for channel {cid}"
             );
             // For agents with systemPrompt support (protocol_version >= 2),
@@ -1702,7 +1746,7 @@ pub async fn run_prompt_task(
             match init_result {
                 Ok(stop_reason) => {
                     tracing::info!(
-                        target: "pool::session",
+                        target: "buzz_acp::pool::session",
                         "initial_message complete for channel {cid}: {stop_reason:?}"
                     );
                 }
@@ -1720,7 +1764,7 @@ pub async fn run_prompt_task(
                 }
                 Err(AcpError::IdleTimeout(_)) => {
                     tracing::warn!(
-                        target: "pool::session",
+                        target: "buzz_acp::pool::session",
                         "initial_message idle timeout ({}s) for channel {cid} — cancelling",
                         ctx.idle_timeout.as_secs()
                     );
@@ -1746,7 +1790,7 @@ pub async fn run_prompt_task(
                         }
                         Err(e) => {
                             tracing::error!(
-                                target: "pool::session",
+                                target: "buzz_acp::pool::session",
                                 "cancel_with_cleanup failed during initial_message timeout: {e}"
                             );
                             agent.state.invalidate(&source);
@@ -1765,7 +1809,7 @@ pub async fn run_prompt_task(
                 Err(AcpError::HardTimeout { silence }) => {
                     let recently_active = silence < RECENT_ACTIVITY_WINDOW;
                     tracing::error!(
-                        target: "pool::session",
+                        target: "buzz_acp::pool::session",
                         "hard timeout ({}s cap, silence {silence:?}, recently_active={recently_active}) during initial_message for channel {cid} — agent process is unrecoverable",
                         ctx.max_turn_duration.as_secs()
                     );
@@ -1782,7 +1826,7 @@ pub async fn run_prompt_task(
                 }
                 Err(e) => {
                     tracing::error!(
-                        target: "pool::session",
+                        target: "buzz_acp::pool::session",
                         "initial_message failed for channel {cid}: {e} — invalidating session"
                     );
                     agent.state.invalidate(&source);
@@ -1842,7 +1886,7 @@ pub async fn run_prompt_task(
         slash_command = crate::queue::slash_command_for_batch(b, &known_names);
         if let Some(ref cmd) = slash_command {
             tracing::info!(
-                target: "pool::prompt",
+                target: "buzz_acp::pool::prompt",
                 channel = %b.channel_id,
                 command = %cmd,
                 "slash-command pass-through"
@@ -1908,7 +1952,7 @@ pub async fn run_prompt_task(
     // zero completions either way, so anything reading them afterwards has to
     // guess which happened.
     tracing::info!(
-        target: "pool::prompt",
+        target: "buzz_acp::pool::prompt",
         "turn starting for {}",
         prompt_label(&source)
     );
@@ -2041,12 +2085,12 @@ pub async fn run_prompt_task(
                             ControlSignal::Rotate | ControlSignal::SwitchModel(_)
                         ) {
                             tracing::debug!(
-                                target: "pool::prompt",
+                                target: "buzz_acp::pool::prompt",
                                 "rotate/switch signal arrived but turn already completed — invalidating session"
                             );
                         } else {
                             tracing::debug!(
-                                target: "pool::prompt",
+                                target: "buzz_acp::pool::prompt",
                                 "control signal arrived but turn already completed — treating as success"
                             );
                         }
@@ -2055,6 +2099,28 @@ pub async fn run_prompt_task(
                             &source,
                             &control_signal,
                         );
+                        // The prompt's own `Ok(EndTurn)` was consumed by
+                        // `select!`, so this path synthesizes it — and must
+                        // therefore classify it exactly like the natural one.
+                        // The polling invariant above (biased `select!`, and
+                        // no yield between clearing `last_prompt_id` and
+                        // returning) makes this unreachable for a natural
+                        // completion today, but that invariant lives in
+                        // another function and one inserted `.await` would
+                        // silently turn this branch into a dead-turn bypass.
+                        // Sharing the classifier removes the drift entirely.
+                        if is_dead_turn(
+                            &source,
+                            &StopReason::EndTurn,
+                            batch_requires_response(batch.as_ref()),
+                            agent.acp.turn_output_epoch(),
+                        ) {
+                            finish_dead_turn(
+                                &ctx, &result_tx, agent, source, batch, &session_id, &turn_id,
+                            )
+                            .await;
+                            return;
+                        }
                         let usage = agent.acp.take_turn_usage();
                         publish_agent_turn_metric(
                             &ctx,
@@ -2084,6 +2150,25 @@ pub async fn run_prompt_task(
         Ok(stop_reason) => {
             log_stop_reason(&source, &stop_reason);
 
+            if is_dead_turn(
+                &source,
+                &stop_reason,
+                batch_requires_response(batch.as_ref()),
+                agent.acp.turn_output_epoch(),
+            ) {
+                finish_dead_turn(
+                    &ctx,
+                    &result_tx,
+                    agent,
+                    source,
+                    batch,
+                    &session_id,
+                    &turn_id,
+                )
+                .await;
+                return;
+            }
+
             let should_rotate = matches!(
                 stop_reason,
                 StopReason::MaxTokens | StopReason::MaxTurnRequests
@@ -2110,7 +2195,7 @@ pub async fn run_prompt_task(
 
             if should_rotate {
                 tracing::info!(
-                    target: "pool::session",
+                    target: "buzz_acp::pool::session",
                     "rotating session for {source:?} after {stop_reason:?}",
                 );
                 agent.state.invalidate(&source);
@@ -2138,7 +2223,7 @@ pub async fn run_prompt_task(
             );
         }
         Err(AcpError::AgentExited) => {
-            tracing::error!(target: "pool::prompt", "agent {} exited during prompt", agent.index);
+            tracing::error!(target: "buzz_acp::pool::prompt", "agent {} exited during prompt", agent.index);
             agent.state.invalidate_all();
             let usage = agent.acp.take_turn_usage();
             publish_agent_turn_metric(
@@ -2161,7 +2246,7 @@ pub async fn run_prompt_task(
         }
         Err(AcpError::IdleTimeout(_)) => {
             tracing::warn!(
-                target: "pool::prompt",
+                target: "buzz_acp::pool::prompt",
                 "idle timeout ({}s) — cancelling session {session_id}",
                 ctx.idle_timeout.as_secs()
             );
@@ -2195,7 +2280,7 @@ pub async fn run_prompt_task(
                 }
                 Err(AcpError::AgentExited) => {
                     tracing::error!(
-                        target: "pool::prompt",
+                        target: "buzz_acp::pool::prompt",
                         "agent {} exited during cancel_with_cleanup",
                         agent.index
                     );
@@ -2221,7 +2306,7 @@ pub async fn run_prompt_task(
                 }
                 Err(e) => {
                     tracing::error!(
-                        target: "pool::prompt",
+                        target: "buzz_acp::pool::prompt",
                         "cancel_with_cleanup error: {e} — invalidating session"
                     );
                     agent.state.invalidate(&source);
@@ -2249,7 +2334,7 @@ pub async fn run_prompt_task(
         Err(AcpError::HardTimeout { silence }) => {
             let recently_active = silence < RECENT_ACTIVITY_WINDOW;
             tracing::error!(
-                target: "pool::prompt",
+                target: "buzz_acp::pool::prompt",
                 "hard timeout ({}s cap, silence {silence:?}, recently_active={recently_active}) — agent process is unrecoverable, invalidating all sessions",
                 ctx.max_turn_duration.as_secs()
             );
@@ -2274,7 +2359,7 @@ pub async fn run_prompt_task(
             );
         }
         Err(e) => {
-            tracing::error!(target: "pool::prompt", "session_prompt error: {e}");
+            tracing::error!(target: "buzz_acp::pool::prompt", "session_prompt error: {e}");
             // AgentError means the agent caught a problem before mutating
             // session state (e.g. bad LLM response). The session is healthy —
             // don't invalidate it. Other errors may have corrupted state.
@@ -2416,7 +2501,7 @@ async fn fetch_canvas_section(channel_id: Uuid, rest: &RestClient) -> Option<Str
         Ok(Ok(v)) => v,
         Ok(Err(e)) => {
             tracing::warn!(
-                target: "canvas::fetch",
+                target: "buzz_acp::canvas::fetch",
                 channel = %channel_id,
                 "canvas query failed: {e} — emitting no section"
             );
@@ -2424,7 +2509,7 @@ async fn fetch_canvas_section(channel_id: Uuid, rest: &RestClient) -> Option<Str
         }
         Err(_) => {
             tracing::warn!(
-                target: "canvas::fetch",
+                target: "buzz_acp::canvas::fetch",
                 channel = %channel_id,
                 timeout_ms = CANVAS_FETCH_TIMEOUT.as_millis() as u64,
                 "canvas fetch timed out — emitting no section"
@@ -2437,7 +2522,7 @@ async fn fetch_canvas_section(channel_id: Uuid, rest: &RestClient) -> Option<Str
         Some(arr) => arr,
         None => {
             tracing::warn!(
-                target: "canvas::fetch",
+                target: "buzz_acp::canvas::fetch",
                 channel = %channel_id,
                 "canvas query response is not a JSON array — emitting no section"
             );
@@ -2468,7 +2553,7 @@ pub(crate) fn canvas_section_from_query_response(
         Ok(ev) => ev,
         Err(err) => {
             tracing::warn!(
-                target: "canvas::fetch",
+                target: "buzz_acp::canvas::fetch",
                 channel = %channel_uuid,
                 %err,
                 "canvas query returned a malformed event — emitting no section",
@@ -2481,7 +2566,7 @@ pub(crate) fn canvas_section_from_query_response(
     // A structurally complete but tampered event must not supply trusted metadata.
     if let Err(err) = event.verify() {
         tracing::warn!(
-            target: "canvas::fetch",
+            target: "buzz_acp::canvas::fetch",
             channel = %channel_uuid,
             %err,
             "canvas event failed signature verification — emitting no section",
@@ -2492,7 +2577,7 @@ pub(crate) fn canvas_section_from_query_response(
     // Validate kind: must be KIND_CANVAS (40100).
     if event.kind != nostr::Kind::Custom(buzz_core::kind::KIND_CANVAS as u16) {
         tracing::warn!(
-            target: "canvas::fetch",
+            target: "buzz_acp::canvas::fetch",
             channel = %channel_uuid,
             kind = %event.kind.as_u16(),
             "canvas event has unexpected kind — emitting no section",
@@ -2509,7 +2594,7 @@ pub(crate) fn canvas_section_from_query_response(
     });
     if !h_tag_matches {
         tracing::warn!(
-            target: "canvas::fetch",
+            target: "buzz_acp::canvas::fetch",
             channel = %channel_uuid,
             "canvas event is missing expected h-tag — emitting no section",
         );
@@ -2519,7 +2604,7 @@ pub(crate) fn canvas_section_from_query_response(
     // Blank content means the canvas was cleared; do not fall back to older events.
     if event.content.trim().is_empty() {
         tracing::debug!(
-            target: "canvas::fetch",
+            target: "buzz_acp::canvas::fetch",
             channel = %channel_uuid,
             "latest canvas event has blank content — emitting no section"
         );
@@ -2536,7 +2621,7 @@ pub(crate) fn canvas_section_from_query_response(
         Ok(s) => s,
         Err(_) => {
             tracing::warn!(
-                target: "canvas::fetch",
+                target: "buzz_acp::canvas::fetch",
                 channel = %channel_uuid,
                 "canvas event created_at overflows i64 — emitting no section",
             );
@@ -2547,7 +2632,7 @@ pub(crate) fn canvas_section_from_query_response(
         Some(dt) => dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
         None => {
             tracing::warn!(
-                target: "canvas::fetch",
+                target: "buzz_acp::canvas::fetch",
                 channel = %channel_uuid,
                 ts_secs,
                 "canvas event has out-of-range created_at — emitting no section",
@@ -2557,7 +2642,7 @@ pub(crate) fn canvas_section_from_query_response(
     };
 
     tracing::info!(
-        target: "canvas::fetch",
+        target: "buzz_acp::canvas::fetch",
         channel = %channel_uuid,
         event_id = %id,
         "injected channel canvas metadata section into system prompt"
@@ -3328,7 +3413,105 @@ fn classify_control_cancel_failure(
     }
 }
 
-/// How a turn's source is named in the `pool::prompt` log lines.
+/// Whether a turn that returned normally in fact left a question unanswered.
+///
+/// A mention that ends `end_turn` having streamed no assistant text and
+/// completed no tool call answered the user with silence. That is
+/// indistinguishable from a healthy turn at the protocol level — `end_turn`
+/// is what the agent reports either way — so it must be classified here
+/// rather than inferred later, and reported as a failure so the batch flows
+/// through the same backoff/dead-letter path as any other failed turn.
+///
+/// Silence is only a failure when someone was owed an answer. A batch of
+/// passive traffic — matched by a `require_mention: false` rule and not
+/// p-tagging the agent — is entitled to produce nothing, which is exactly what
+/// the shipped base prompt tells agents to do when they have nothing to add.
+/// Retrying that would turn correct restraint into ten retries and a failure
+/// notice, so `batch_requires_response` gates the whole predicate.
+///
+/// Only channel turns qualify. Heartbeats are self-prompts with no waiting
+/// user and no batch to retry, and an agent with nothing to say on a
+/// heartbeat is behaving correctly. Every non-`EndTurn` stop is already
+/// classified by its own arm.
+///
+/// Mid-turn steered events are NOT judged here — they arrived after the batch
+/// and carry their own acceptance epoch, so the queue settles them in
+/// [`crate::queue::EventQueue::settle_turn_steers`].
+fn is_dead_turn(
+    source: &PromptSource,
+    stop_reason: &StopReason,
+    batch_requires_response: bool,
+    final_output_epoch: u64,
+) -> bool {
+    matches!(source, PromptSource::Channel(_))
+        && matches!(stop_reason, StopReason::EndTurn)
+        && batch_requires_response
+        && final_output_epoch == 0
+}
+
+/// Whether any event in `batch` is one the agent is expected to answer.
+///
+/// Cancelled events count: a merged re-prompt still owes an answer to the
+/// mention that was interrupted.
+fn batch_requires_response(batch: Option<&FlushBatch>) -> bool {
+    batch.is_some_and(|b| {
+        b.events
+            .iter()
+            .chain(b.cancelled_events.iter())
+            .any(|be| be.requires_response)
+    })
+}
+
+/// Report a turn [`is_dead_turn`] classified as dead: log it, drop the session
+/// that produced nothing, publish the turn metric as an error, and return the
+/// agent with an error outcome so the batch flows through the main loop's
+/// existing backoff/dead-letter path.
+///
+/// Shared by both completion paths — the natural `Ok(stop_reason)` arm and the
+/// synthesized completion in the control-signal race — so neither can classify
+/// the same turn differently.
+async fn finish_dead_turn(
+    ctx: &PromptContext,
+    result_tx: &mpsc::UnboundedSender<PromptResult>,
+    mut agent: OwnedAgent,
+    source: PromptSource,
+    batch: Option<FlushBatch>,
+    session_id: &str,
+    turn_id: &str,
+) {
+    tracing::error!(
+        target: "buzz_acp::pool::prompt",
+        "turn for {} ended with no message and no completed tool call — treating as failed",
+        prompt_label(&source)
+    );
+    // The session produced nothing; whatever state it is in did not serve this
+    // turn, so start the retry on a fresh one.
+    agent.state.invalidate(&source);
+    let observer_channel_id = match &source {
+        PromptSource::Channel(channel_id) => Some(*channel_id),
+        PromptSource::Heartbeat => None,
+    };
+    let usage = agent.acp.take_turn_usage();
+    publish_agent_turn_metric(
+        ctx,
+        usage,
+        observer_channel_id,
+        session_id,
+        turn_id,
+        Some(buzz_core::agent_turn_metric::StopReason::Error),
+    )
+    .await;
+    send_prompt_result(
+        result_tx,
+        turn_id,
+        agent,
+        source,
+        PromptOutcome::Error(dead_turn_error()),
+        requeue_batch_if_queue(ctx, batch),
+    );
+}
+
+/// How a turn's source is named in the `buzz_acp::pool::prompt` log lines.
 ///
 /// Shared by the turn-start and turn-stop lines so a log can be read as pairs.
 fn prompt_label(source: &PromptSource) -> String {
@@ -3343,19 +3526,19 @@ fn log_stop_reason(source: &PromptSource, stop_reason: &StopReason) {
     let label = prompt_label(source);
     match stop_reason {
         StopReason::EndTurn => {
-            tracing::info!(target: "pool::prompt", "turn complete for {label}: end_turn");
+            tracing::info!(target: "buzz_acp::pool::prompt", "turn complete for {label}: end_turn");
         }
         StopReason::Cancelled => {
-            tracing::warn!(target: "pool::prompt", "turn cancelled for {label}");
+            tracing::warn!(target: "buzz_acp::pool::prompt", "turn cancelled for {label}");
         }
         StopReason::MaxTokens => {
-            tracing::warn!(target: "pool::prompt", "turn hit max_tokens for {label} — session will be rotated");
+            tracing::warn!(target: "buzz_acp::pool::prompt", "turn hit max_tokens for {label} — session will be rotated");
         }
         StopReason::MaxTurnRequests => {
-            tracing::warn!(target: "pool::prompt", "turn hit max_turn_requests for {label} — session will be rotated");
+            tracing::warn!(target: "buzz_acp::pool::prompt", "turn hit max_turn_requests for {label} — session will be rotated");
         }
         StopReason::Refusal => {
-            tracing::warn!(target: "pool::prompt", "turn refused for {label}");
+            tracing::warn!(target: "buzz_acp::pool::prompt", "turn refused for {label}");
         }
     }
 }
@@ -3693,7 +3876,7 @@ async fn publish_agent_turn_metric(
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(
-                target: "pool::metrics",
+                target: "buzz_acp::pool::metrics",
                 session_id,
                 turn_id,
                 "NIP-AM: encrypt failed: {e}"
@@ -3716,7 +3899,7 @@ async fn publish_agent_turn_metric(
         Ok(e) => e,
         Err(e) => {
             tracing::warn!(
-                target: "pool::metrics",
+                target: "buzz_acp::pool::metrics",
                 session_id,
                 turn_id,
                 "NIP-AM: sign failed: {e}"
@@ -3728,13 +3911,13 @@ async fn publish_agent_turn_metric(
     match tokio::time::timeout(METRIC_TIMEOUT, ctx.rest_client.submit_event(&event)).await {
         Ok(Ok(_)) => {}
         Ok(Err(e)) => tracing::warn!(
-            target: "pool::metrics",
+            target: "buzz_acp::pool::metrics",
             session_id,
             turn_id,
             "NIP-AM: publish failed: {e}"
         ),
         Err(_) => tracing::warn!(
-            target: "pool::metrics",
+            target: "buzz_acp::pool::metrics",
             session_id,
             turn_id,
             "NIP-AM: publish timed out"
@@ -5004,6 +5187,7 @@ mod tests {
                 event,
                 prompt_tag: "@mention".into(),
                 received_at: std::time::Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -5330,6 +5514,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: std::time::Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -5545,6 +5730,163 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    // ── is_dead_turn ────────────────────────────────────────────────────────
+    // The sole discriminator between "the agent had nothing to add" and "the
+    // mention silently vanished". Every axis is pinned: source, stop reason,
+    // whether anyone was owed an answer, and whether the turn produced
+    // anything.
+
+    #[test]
+    fn test_is_dead_turn_only_fires_for_silent_channel_end_turns() {
+        let channel = PromptSource::Channel(Uuid::new_v4());
+        let cases = [
+            // (source, stop_reason, requires_response, epoch, expected, why)
+            (
+                &channel,
+                StopReason::EndTurn,
+                true,
+                0,
+                true,
+                "a channel mention answered with nothing is the bug",
+            ),
+            (
+                &channel,
+                StopReason::EndTurn,
+                true,
+                1,
+                false,
+                "a channel turn that produced output is a normal success",
+            ),
+            (
+                &channel,
+                StopReason::EndTurn,
+                false,
+                0,
+                false,
+                "passive traffic is entitled to silence — base_prompt.md says so",
+            ),
+            (
+                &PromptSource::Heartbeat,
+                StopReason::EndTurn,
+                true,
+                0,
+                false,
+                "a silent heartbeat is correct behaviour — nobody is waiting",
+            ),
+            // Non-EndTurn stops are already classified by their own arms;
+            // re-reporting them here would double-count the failure.
+            (
+                &channel,
+                StopReason::Cancelled,
+                true,
+                0,
+                false,
+                "cancelled is owned by the cancel path",
+            ),
+            (
+                &channel,
+                StopReason::MaxTokens,
+                true,
+                0,
+                false,
+                "max_tokens already rotates the session",
+            ),
+            (
+                &channel,
+                StopReason::MaxTurnRequests,
+                true,
+                0,
+                false,
+                "max_turn_requests already rotates the session",
+            ),
+            (
+                &channel,
+                StopReason::Refusal,
+                true,
+                0,
+                false,
+                "a refusal is a deliberate answer, not a dead turn",
+            ),
+        ];
+
+        for (source, stop_reason, requires_response, epoch, expected, why) in cases {
+            assert_eq!(
+                is_dead_turn(source, &stop_reason, requires_response, epoch),
+                expected,
+                "{source:?} + {stop_reason:?} + requires_response={requires_response} \
+                 + epoch={epoch}: {why}"
+            );
+        }
+    }
+
+    // ── batch_requires_response ─────────────────────────────────────────────
+
+    fn batch_event(requires_response: bool) -> crate::queue::BatchEvent {
+        let keys = Keys::generate();
+        crate::queue::BatchEvent {
+            event: EventBuilder::new(Kind::Custom(9), "hi")
+                .sign_with_keys(&keys)
+                .unwrap(),
+            prompt_tag: "test".into(),
+            received_at: std::time::Instant::now(),
+            requires_response,
+        }
+    }
+
+    #[test]
+    fn test_batch_requires_response_is_true_when_any_event_needs_an_answer() {
+        let channel_id = Uuid::new_v4();
+        let batch = FlushBatch {
+            channel_id,
+            events: vec![batch_event(false), batch_event(true)],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+
+        assert!(
+            batch_requires_response(Some(&batch)),
+            "one mention among passive events still owes an answer"
+        );
+    }
+
+    #[test]
+    fn test_batch_requires_response_counts_cancelled_events() {
+        // A merged re-prompt still owes an answer to the mention that was
+        // interrupted, even though the new events are all passive.
+        let channel_id = Uuid::new_v4();
+        let batch = FlushBatch {
+            channel_id,
+            events: vec![batch_event(false)],
+            cancelled_events: vec![batch_event(true)],
+            cancel_reason: Some(CancelReason::Steer),
+        };
+
+        assert!(
+            batch_requires_response(Some(&batch)),
+            "the interrupted mention is still owed an answer"
+        );
+    }
+
+    #[test]
+    fn test_batch_requires_response_is_false_for_passive_and_absent_batches() {
+        let channel_id = Uuid::new_v4();
+        let passive = FlushBatch {
+            channel_id,
+            events: vec![batch_event(false), batch_event(false)],
+            cancelled_events: vec![],
+            cancel_reason: None,
+        };
+
+        assert!(
+            !batch_requires_response(Some(&passive)),
+            "no event in the batch asked the agent anything"
+        );
+        assert!(
+            !batch_requires_response(None),
+            "a heartbeat has no batch and no one waiting"
+        );
     }
 
     // ── turn liveness emission ───────────────────────────────────────────────

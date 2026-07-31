@@ -49,6 +49,11 @@ pub struct QueuedEvent {
     pub received_at: Instant,
     /// Tag identifying which rule (or mode) matched this event.
     pub prompt_tag: String,
+    /// Whether the agent is expected to answer this event. Carried from
+    /// [`crate::filter::MatchedRule::requires_response`] so the harness can
+    /// tell a mention that went unanswered (a failure worth retrying) from
+    /// passive traffic the agent is entitled to ignore.
+    pub requires_response: bool,
 }
 
 /// A single event inside a [`FlushBatch`].
@@ -57,6 +62,18 @@ pub struct BatchEvent {
     pub event: Event,
     pub prompt_tag: String,
     pub received_at: Instant,
+    /// See [`QueuedEvent::requires_response`].
+    pub requires_response: bool,
+}
+
+/// An event handed to the agent mid-turn by a successful native steer,
+/// awaiting the enclosing turn's verdict.
+#[derive(Debug, Clone)]
+struct DeliveredSteer {
+    event: QueuedEvent,
+    /// The turn's output epoch at the moment the steer was accepted. The
+    /// agent answered this event only if the turn's final epoch is greater.
+    accepted_at_epoch: u64,
 }
 
 /// Why a batch's prior turn was cancelled — controls how `format_prompt`
@@ -164,6 +181,20 @@ pub struct EventQueue {
     /// by `flush_next` / `has_flushable_work` (recover, not log-and-drop —
     /// the events were never delivered to the agent).
     withheld_native_steer: HashMap<Uuid, Vec<QueuedEvent>>,
+    /// Events successfully delivered into a running turn by a native steer,
+    /// held until that turn is classified. Keyed by channel.
+    ///
+    /// A delivered steer sits between the two states the queue used to model:
+    /// it must not be redelivered by normal dispatch (the agent already has
+    /// it), but it is not yet safe to forget either — if the enclosing turn
+    /// ends without producing any output after the delivery, the event was
+    /// swallowed and has to go back for retry. Dropping it at ack time (the
+    /// prior behaviour) is exactly how a mid-turn mention could vanish.
+    ///
+    /// Populated by [`record_delivered_steer`](Self::record_delivered_steer),
+    /// drained by [`settle_turn_steers`](Self::settle_turn_steers)
+    /// when the turn terminates.
+    delivered_native_steer: HashMap<Uuid, Vec<DeliveredSteer>>,
     /// Duration after which an in-flight channel is auto-expired as orphaned.
     /// Must be strictly greater than `max_turn_duration` so a turn running to
     /// the hard cap returns via `mark_complete` before the backstop fires.
@@ -188,6 +219,7 @@ impl EventQueue {
             cancelled_batches: HashMap::new(),
             cancel_reasons: HashMap::new(),
             withheld_native_steer: HashMap::new(),
+            delivered_native_steer: HashMap::new(),
             in_flight_deadline: Duration::from_secs(DEFAULT_IN_FLIGHT_DEADLINE_SECS),
         }
     }
@@ -283,7 +315,7 @@ impl EventQueue {
             // them. Unlike the in-flight batch above (already delivered to a
             // now-hung prompt — nothing to recover), these events were never
             // delivered to the agent.
-            self.recover_withheld_for_expired_channel(id);
+            self.recover_steer_events_for_expired_channel(id);
         }
 
         // Find the channel whose head event has the oldest received_at,
@@ -341,6 +373,7 @@ impl EventQueue {
                 event: qe.event,
                 prompt_tag: qe.prompt_tag,
                 received_at: qe.received_at,
+                requires_response: qe.requires_response,
             })
             .collect();
         // Relay replay delivers stored events newest-first (`ORDER BY
@@ -419,6 +452,10 @@ impl EventQueue {
     /// its fairness position. The retry delay comes from exponential backoff,
     /// not from resetting received_at.
     ///
+    /// The whole batch is reinserted — see
+    /// [`reinsert_batch_front`](Self::reinsert_batch_front) for why
+    /// `cancelled_events` are normalised into ordinary queued events.
+    ///
     /// After [`MAX_RETRIES`] attempts the batch is dead-lettered: logged at
     /// ERROR and returned to the caller (rather than requeued) so a visible
     /// failure notice can be posted to the channel. Returns `None` when the
@@ -435,13 +472,14 @@ impl EventQueue {
         };
 
         if attempt > MAX_RETRIES {
+            let events = batch.events.len() + batch.cancelled_events.len();
             tracing::error!(
                 channel_id = %channel_id,
                 attempt,
-                events = batch.events.len(),
+                events,
                 "dead-lettering batch after {} retries — discarding {} events",
                 MAX_RETRIES,
-                batch.events.len(),
+                events,
             );
             self.retry_counts.remove(&channel_id);
             // Also clear retry_after so fresh traffic on this channel isn't
@@ -468,33 +506,57 @@ impl EventQueue {
             attempt,
             max = MAX_RETRIES,
             delay_secs = delay.as_secs_f64(),
-            events = batch.events.len(),
+            events = batch.events.len() + batch.cancelled_events.len(),
             "requeueing failed batch with backoff"
         );
 
+        self.reinsert_batch_front(batch);
+        self.retry_after.insert(channel_id, Instant::now() + delay);
+        None
+    }
+
+    /// Push every event a batch was prompted with back to the FRONT of its
+    /// channel's queue, preserving each event's `prompt_tag`, `received_at`,
+    /// and `requires_response`.
+    ///
+    /// Both buckets are reinserted. A merged re-prompt carries the earlier,
+    /// interrupted events in `cancelled_events`; restoring only `events` would
+    /// silently discard them, which for a response-required mention is exactly
+    /// the silent-loss class the retry path exists to prevent.
+    ///
+    /// `cancelled_events` are normalised into ordinary queued events rather
+    /// than returned to the cancelled side table, for two reasons. The side
+    /// table is exempt from `retry_after` in `flush_next`'s cancelled-only
+    /// fallback, so restoring them there would let a throttled batch re-flush
+    /// immediately and spin. And the merge annotation frames work an agent was
+    /// interrupted part-way through; after a failed turn there is no
+    /// in-progress work left to frame — every event is simply pending again.
+    ///
+    /// Cancelled events precede the newer events they were merged with, so the
+    /// queue front stays in arrival order.
+    fn reinsert_batch_front(&mut self, batch: FlushBatch) {
+        let channel_id = batch.channel_id;
         let queue = self.queues.entry(channel_id).or_default();
         // Push to front in reverse order so original order is preserved.
-        for be in batch.events.into_iter().rev() {
+        for be in batch.cancelled_events.into_iter().chain(batch.events).rev() {
             queue.push_front(QueuedEvent {
                 channel_id,
                 event: be.event,
                 prompt_tag: be.prompt_tag,
                 received_at: be.received_at, // preserve original timestamp (#46)
+                requires_response: be.requires_response,
             });
         }
-        // Enforce per-channel cap: trim oldest (back) events if requeue pushed
-        // the queue over the limit. Without this, repeated requeue+push cycles
+        // Enforce per-channel cap. Without this, repeated requeue+push cycles
         // can grow the queue unboundedly.
         while queue.len() > MAX_PENDING_PER_CHANNEL {
             queue.pop_back();
             tracing::warn!(
                 channel_id = %channel_id,
                 limit = MAX_PENDING_PER_CHANNEL,
-                "requeue overflow — dropped oldest event to enforce cap"
+                "batch reinsert overflow — dropped newest event to enforce cap"
             );
         }
-        self.retry_after.insert(channel_id, Instant::now() + delay);
-        None
     }
 
     /// Re-queue a batch preserving original `received_at` timestamps.
@@ -506,26 +568,7 @@ impl EventQueue {
     /// Does NOT set `retry_after`. Does NOT remove from `in_flight_channels` —
     /// caller must call `mark_complete` separately.
     pub fn requeue_preserve_timestamps(&mut self, batch: FlushBatch) {
-        let channel_id = batch.channel_id;
-        let queue = self.queues.entry(channel_id).or_default();
-        // Push to front in reverse order so original order is preserved.
-        for be in batch.events.into_iter().rev() {
-            queue.push_front(QueuedEvent {
-                channel_id,
-                event: be.event,
-                prompt_tag: be.prompt_tag,
-                received_at: be.received_at,
-            });
-        }
-        // Enforce per-channel cap: trim newest (back) events if over limit.
-        while queue.len() > MAX_PENDING_PER_CHANNEL {
-            queue.pop_back();
-            tracing::warn!(
-                channel_id = %channel_id,
-                limit = MAX_PENDING_PER_CHANNEL,
-                "requeue_preserve overflow — dropped newest event to enforce cap"
-            );
-        }
+        self.reinsert_batch_front(batch);
     }
 
     /// Requeue a cancelled batch so its events appear as `cancelled_events`
@@ -577,7 +620,7 @@ impl EventQueue {
             // Symmetric with the flush_next expiry block: recover withheld
             // goose-native steer events for the expired channel so they are
             // not permanently orphaned in the side table.
-            self.recover_withheld_for_expired_channel(id);
+            self.recover_steer_events_for_expired_channel(id);
         }
 
         self.queues.iter().any(|(id, q)| {
@@ -599,6 +642,17 @@ impl EventQueue {
     #[cfg(test)]
     pub fn queued_event_count(&self, channel_id: &Uuid) -> usize {
         self.queues.get(channel_id).map_or(0, |q| q.len())
+    }
+
+    /// Event IDs queued for a channel, in dispatch order. Test-only — lets
+    /// tests outside this module assert *which* events survived a requeue,
+    /// not just how many.
+    #[cfg(test)]
+    pub fn queued_event_ids(&self, channel_id: &Uuid) -> Vec<String> {
+        self.queues
+            .get(channel_id)
+            .map(|q| q.iter().map(|qe| qe.event.id.to_hex()).collect())
+            .unwrap_or_default()
     }
 
     /// Force a channel's retry-attempt counter to `count`, simulating `count`
@@ -633,6 +687,9 @@ impl EventQueue {
         self.cancelled_batches.remove(&channel_id);
         self.cancel_reasons.remove(&channel_id);
         self.withheld_native_steer.remove(&channel_id);
+        // A delivered steer for a channel the agent has left is stale for the
+        // same reason its queued events are: there is nothing to retry into.
+        self.delivered_native_steer.remove(&channel_id);
         // Preserve in_flight_channels AND in_flight_deadlines: the in-flight
         // task will eventually complete (calling mark_complete) or the deadline
         // will expire (auto-cleaning the channel). Removing deadlines without
@@ -653,8 +710,10 @@ impl EventQueue {
     // `withheld_native_steer` so `flush_next` / `has_flushable_work` / the
     // contiguous drain at line 285 cannot see it — closing the race window
     // between `mark_complete` (which clears `in_flight_channels`) and the
-    // ack arriving on the main loop. On `Success` the event is consumed
-    // (`remove_event`); on `Err` / `PromptCompletedNeutral` it is released
+    // ack arriving on the main loop. On `Success` the event moves to the
+    // delivered ledger (`record_delivered_steer`), which keeps it recoverable
+    // until the enclosing turn is classified; on `Err` /
+    // `PromptCompletedNeutral` it is released
     // back to the queue front (`release_native_steer`), preserving its
     // original `received_at` for FIFO fairness.
 
@@ -695,20 +754,26 @@ impl EventQueue {
     ///
     /// Called on `SteerAck::Err(_)` and `SteerAck::PromptCompletedNeutral`
     /// (delivery unknown after prompt completion; restoring queued event
-    /// for normal dispatch). Idempotent: a no-op if the event was already
-    /// removed or never withheld.
+    /// for normal dispatch).
     ///
-    /// Push-to-front matches the discipline of `requeue_preserve_timestamps`
-    /// at line 453, preserving fairness across channels.
-    pub fn release_native_steer(&mut self, channel_id: Uuid, event_id: &str) {
+    /// Returns `true` if the event was withheld and has been released.
+    /// Returns `false` — an idempotent no-op — when it is not in the withheld
+    /// table: it was already released, drained, or settled by
+    /// [`settle_turn_steers`](Self::settle_turn_steers) because the ack lost
+    /// the race with its turn's result. A `false` return means the caller must
+    /// not act on this ack any further; the event's fate is already decided.
+    ///
+    /// Push-to-front matches the discipline of `requeue_preserve_timestamps`,
+    /// preserving fairness across channels.
+    pub fn release_native_steer(&mut self, channel_id: Uuid, event_id: &str) -> bool {
         let Some(entries) = self.withheld_native_steer.get_mut(&channel_id) else {
-            return;
+            return false;
         };
         let Some(pos) = entries
             .iter()
             .position(|qe| qe.event.id.to_hex() == event_id)
         else {
-            return;
+            return false;
         };
         let qe = entries.remove(pos);
         if entries.is_empty() {
@@ -727,49 +792,114 @@ impl EventQueue {
                 "release_native_steer overflow — dropped newest event to enforce cap"
             );
         }
+        true
     }
 
-    /// Drop a specific event by id from both the side table and the main
-    /// queue.
+    /// Move a withheld event into the delivered-steer ledger.
     ///
-    /// Called on `SteerAck::Success` — the agent received the steer, so the
-    /// event has been "delivered" via the non-cancelling path and must not
-    /// be redelivered via normal dispatch. Idempotent across both stores.
-    pub fn remove_event(&mut self, channel_id: Uuid, event_id: &str) {
-        if let Some(entries) = self.withheld_native_steer.get_mut(&channel_id) {
-            entries.retain(|qe| qe.event.id.to_hex() != event_id);
-            if entries.is_empty() {
-                self.withheld_native_steer.remove(&channel_id);
-            }
-        }
-        if let Some(q) = self.queues.get_mut(&channel_id) {
-            q.retain(|qe| qe.event.id.to_hex() != event_id);
-            if q.is_empty() {
-                self.queues.remove(&channel_id);
-            }
-        }
-    }
-
-    /// Bulk-release every withheld event for `channel_id` back to the queue
-    /// front, preserving relative FIFO order.
+    /// Called on `SteerAck::Success`: the agent has the event, so normal
+    /// dispatch must not redeliver it, but the harness cannot yet tell whether
+    /// the agent answered it. `accepted_at_epoch` is the turn's output epoch at
+    /// acceptance; [`settle_turn_steers`](Self::settle_turn_steers)
+    /// compares it against the turn's final epoch.
     ///
-    /// Called from the `in_flight_deadline` expiry blocks in
-    /// `flush_next` and `has_flushable_work` — if a steer ack never arrives
-    /// (read loop hung, watcher never posted), the withheld events would
-    /// otherwise be permanently orphaned. Recover, do not log-and-drop: the
-    /// events were never delivered to the agent, so normal dispatch must
-    /// have a chance to deliver them.
-    ///
-    /// Iterates the stored entries in reverse so per-entry `push_front`
-    /// composes to original-FIFO order at the queue front (same discipline
-    /// as `requeue_preserve_timestamps` at line 453).
-    fn recover_withheld_for_expired_channel(&mut self, channel_id: Uuid) {
-        let Some(entries) = self.withheld_native_steer.remove(&channel_id) else {
-            return;
+    /// Idempotent no-op returning `false` when the event is not withheld —
+    /// already released, drained, never queued, or settled by
+    /// [`settle_turn_steers`](Self::settle_turn_steers) because this ack lost
+    /// the race with its own turn's result.
+    pub fn record_delivered_steer(
+        &mut self,
+        channel_id: Uuid,
+        event_id: &str,
+        accepted_at_epoch: u64,
+    ) -> bool {
+        let Some(entries) = self.withheld_native_steer.get_mut(&channel_id) else {
+            return false;
         };
-        let n = entries.len();
+        let Some(pos) = entries
+            .iter()
+            .position(|qe| qe.event.id.to_hex() == event_id)
+        else {
+            return false;
+        };
+        let event = entries.remove(pos);
+        if entries.is_empty() {
+            self.withheld_native_steer.remove(&channel_id);
+        }
+        self.delivered_native_steer
+            .entry(channel_id)
+            .or_default()
+            .push(DeliveredSteer {
+                event,
+                accepted_at_epoch,
+            });
+        true
+    }
+
+    /// Settle **every** steer event a channel is holding — delivered and still
+    /// withheld — against the turn that has just ended, and report how many
+    /// were released back to the queue.
+    ///
+    /// `final_output_epoch` is the turn's output epoch at termination.
+    ///
+    /// - **Delivered** (a `Success` ack was processed): answered iff the turn
+    ///   produced output *after* the delivery, i.e.
+    ///   `final_output_epoch > accepted_at_epoch`. Answered, or not
+    ///   response-required: retired — the agent handled it (or was never
+    ///   obliged to), and redelivering would double-deliver. Otherwise
+    ///   released for retry.
+    /// - **Withheld** (no ack processed before the turn ended): delivery is
+    ///   unknown, so every entry is released, matching the existing
+    ///   `PromptCompletedNeutral` policy.
+    ///
+    /// Covering both tables in one operation is what makes a late ack safe.
+    /// The ack watcher is a separate task on a separate channel from
+    /// `PromptResult`, so a genuinely-sent `Success` can be processed *after*
+    /// the turn it belongs to has terminated. Leaving the withheld entry for
+    /// that ack to move into the delivered ledger would strand it there with
+    /// no result left to settle it. Instead the turn settles it now, and the
+    /// late ack finds nothing in either table and is a no-op. The cost is at
+    /// most one visible duplicate — the same duplicate-over-silent-loss trade
+    /// the `startedNewTurn` outcome already accepts.
+    ///
+    /// Released events go to the queue front with their original `received_at`
+    /// in arrival order across both tables. Retry stays bounded: a released
+    /// event is redispatched as an ordinary batch, so a second silent turn
+    /// takes it through `requeue`'s backoff and [`MAX_RETRIES`] dead-letter.
+    ///
+    /// Always drains both tables, including on the paths that release nothing,
+    /// so no steer event can outlive its turn.
+    pub fn settle_turn_steers(&mut self, channel_id: Uuid, final_output_epoch: u64) -> usize {
+        let delivered = self
+            .delivered_native_steer
+            .remove(&channel_id)
+            .unwrap_or_default();
+        let withheld = self
+            .withheld_native_steer
+            .remove(&channel_id)
+            .unwrap_or_default();
+        if delivered.is_empty() && withheld.is_empty() {
+            return 0;
+        }
+
+        let mut releasing: Vec<QueuedEvent> = delivered
+            .into_iter()
+            .filter(|d| {
+                let answered = final_output_epoch > d.accepted_at_epoch;
+                !answered && d.event.requires_response
+            })
+            .map(|d| d.event)
+            .chain(withheld)
+            .collect();
+        let released = releasing.len();
+        if released == 0 {
+            return 0;
+        }
+        // Sort then push_front in reverse so the queue front ends up in
+        // arrival order regardless of which table each event came from.
+        releasing.sort_by_key(|qe| qe.received_at);
         let queue = self.queues.entry(channel_id).or_default();
-        for qe in entries.into_iter().rev() {
+        for qe in releasing.into_iter().rev() {
             queue.push_front(qe);
         }
         while queue.len() > MAX_PENDING_PER_CHANNEL {
@@ -777,15 +907,32 @@ impl EventQueue {
             tracing::warn!(
                 channel_id = %channel_id,
                 limit = MAX_PENDING_PER_CHANNEL,
-                "withheld-steer recovery overflow — dropped newest event to enforce cap"
+                "steer settlement overflow — dropped newest event to enforce cap"
             );
         }
-        tracing::warn!(
-            channel_id = %channel_id,
-            recovered = n,
-            "in-flight expiry recovered withheld steer event(s) — \
-             steer ack never arrived; normal dispatch will deliver"
-        );
+        released
+    }
+
+    /// Settle an expired in-flight channel's steer events as if its turn
+    /// produced nothing.
+    ///
+    /// Called from the `in_flight_deadline` expiry blocks in `flush_next` and
+    /// `has_flushable_work`. An expired channel never reaches terminal
+    /// classification, so nothing else would settle its steer tables: a
+    /// withheld event whose ack never arrived (read loop hung, watcher never
+    /// posted) and a delivered event whose turn is gone are both recovered
+    /// rather than logged and dropped. Epoch 0 is the honest verdict — nothing
+    /// that turn may have emitted after the delivery is observable any more.
+    fn recover_steer_events_for_expired_channel(&mut self, channel_id: Uuid) {
+        let released = self.settle_turn_steers(channel_id, 0);
+        if released > 0 {
+            tracing::warn!(
+                channel_id = %channel_id,
+                released,
+                "in-flight expiry released steer event(s) — turn never reported a result; \
+                 normal dispatch will deliver"
+            );
+        }
     }
 
     /// Compact expired metadata entries to prevent unbounded map growth.
@@ -1064,30 +1211,30 @@ fn format_prompt_actor(pubkey: &str, profile_lookup: Option<&PromptProfileLookup
     }
 }
 
-/// Format the per-event `[Event]` block for a single [`BatchEvent`].
+/// Format the per-event `[Event]` block for a single event.
 ///
 /// Includes: event_id, channel (name + UUID), kind, sender (hex + npub),
 /// time, content, all tags (never stripped), and parsed structural fields.
 ///
-/// Reused by the goose-native steer path (lib.rs mode-gate) to render the
-/// single withheld event for delivery via `_goose/unstable/session/steer`,
-/// without paying for the batch-level context blocks the in-flight turn
-/// already has.
+/// Takes the bare `Event` rather than a [`BatchEvent`] because rendering reads
+/// nothing else: the goose-native steer path (lib.rs mode-gate) renders a
+/// single withheld event for delivery via `_goose/unstable/session/steer`
+/// without a batch to draw one from.
 pub(crate) fn format_event_block(
     channel_id: Uuid,
     channel_info: Option<&PromptChannelInfo>,
-    be: &BatchEvent,
+    event: &Event,
     profile_lookup: Option<&PromptProfileLookup>,
 ) -> String {
-    let hex = be.event.pubkey.to_hex();
-    let npub = be.event.pubkey.to_bech32().unwrap_or_else(|_| hex.clone());
+    let hex = event.pubkey.to_hex();
+    let npub = event.pubkey.to_bech32().unwrap_or_else(|_| hex.clone());
 
-    let time = chrono::DateTime::from_timestamp(be.event.created_at.as_secs() as i64, 0)
+    let time = chrono::DateTime::from_timestamp(event.created_at.as_secs() as i64, 0)
         .map(|dt| dt.to_rfc3339())
-        .unwrap_or_else(|| be.event.created_at.as_secs().to_string());
+        .unwrap_or_else(|| event.created_at.as_secs().to_string());
 
-    let kind = be.event.kind.as_u16() as u32;
-    let event_id = be.event.id.to_hex();
+    let kind = event.kind.as_u16() as u32;
+    let event_id = event.id.to_hex();
 
     let channel_display = match channel_info {
         Some(ci) => format!("{} (#{channel_id})", ci.name),
@@ -1105,17 +1252,17 @@ pub(crate) fn format_event_block(
             Some(label) => format!("{label} (npub: {npub}, hex: {hex})"),
             None => format!("{npub} (hex: {hex})"),
         },
-        be.event.content,
+        event.content,
     );
 
     // Always include tags — they carry structural information.
-    let tags_json: Vec<&[String]> = be.event.tags.iter().map(|t| t.as_slice()).collect();
+    let tags_json: Vec<&[String]> = event.tags.iter().map(|t| t.as_slice()).collect();
     if let Ok(tags_str) = serde_json::to_string(&tags_json) {
         block.push_str(&format!("\nTags: {tags_str}"));
     }
 
     // Parsed structural fields.
-    let thread = parse_thread_tags(&be.event);
+    let thread = parse_thread_tags(event);
     let mut parsed_parts = Vec::new();
     if let Some(ref p) = thread.parent_event_id {
         parsed_parts.push(format!("parent={p}"));
@@ -1509,7 +1656,12 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
                 "\n\n--- Event {} ({}) ---\n{}",
                 i + 1,
                 be.prompt_tag,
-                format_event_block(batch.channel_id, args.channel_info, be, args.profile_lookup)
+                format_event_block(
+                    batch.channel_id,
+                    args.channel_info,
+                    &be.event,
+                    args.profile_lookup
+                )
             ));
         }
         sections.push(s);
@@ -1523,13 +1675,23 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
                 "{}\n\n--- Event 1 ({}) ---\n{}",
                 framing.new_header_single,
                 be.prompt_tag,
-                format_event_block(batch.channel_id, args.channel_info, be, args.profile_lookup)
+                format_event_block(
+                    batch.channel_id,
+                    args.channel_info,
+                    &be.event,
+                    args.profile_lookup
+                )
             )
         } else {
             format!(
                 "[Buzz event: {}]\n{}",
                 be.prompt_tag,
-                format_event_block(batch.channel_id, args.channel_info, be, args.profile_lookup)
+                format_event_block(
+                    batch.channel_id,
+                    args.channel_info,
+                    &be.event,
+                    args.profile_lookup
+                )
             )
         }
     } else {
@@ -1548,7 +1710,12 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
                 "\n\n--- Event {} ({}) ---\n{}",
                 i + 1,
                 be.prompt_tag,
-                format_event_block(batch.channel_id, args.channel_info, be, args.profile_lookup)
+                format_event_block(
+                    batch.channel_id,
+                    args.channel_info,
+                    &be.event,
+                    args.profile_lookup
+                )
             ));
         }
         s
@@ -1647,6 +1814,7 @@ mod tests {
             event: make_event(content),
             received_at: Instant::now(),
             prompt_tag: "test".into(),
+            requires_response: true,
         }
     }
 
@@ -1657,6 +1825,7 @@ mod tests {
             event: make_event(content),
             received_at: Instant::now() - age,
             prompt_tag: "test".into(),
+            requires_response: true,
         }
     }
 
@@ -1677,6 +1846,7 @@ mod tests {
             event,
             received_at: Instant::now(),
             prompt_tag: "test".into(),
+            requires_response: true,
         }
     }
 
@@ -1872,6 +2042,7 @@ mod tests {
                 event,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -1902,11 +2073,13 @@ mod tests {
                 event: make_event("the new message"),
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![BatchEvent {
                 event: make_event("the original task"),
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancel_reason: reason,
         }
@@ -2034,17 +2207,20 @@ mod tests {
                     event: make_event("new one"),
                     prompt_tag: "@mention".into(),
                     received_at: Instant::now(),
+                    requires_response: true,
                 },
                 BatchEvent {
                     event: make_event("new two"),
                     prompt_tag: "@mention".into(),
                     received_at: Instant::now(),
+                    requires_response: true,
                 },
             ],
             cancelled_events: vec![BatchEvent {
                 event: make_event("original"),
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancel_reason: Some(CancelReason::Steer),
         };
@@ -2090,11 +2266,13 @@ mod tests {
                 event: steering,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![BatchEvent {
                 event: original,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancel_reason: Some(CancelReason::Steer),
         };
@@ -2183,16 +2361,19 @@ mod tests {
                     event: e1,
                     prompt_tag: "tag-a".into(),
                     received_at: Instant::now(),
+                    requires_response: true,
                 },
                 BatchEvent {
                     event: e2,
                     prompt_tag: "tag-b".into(),
                     received_at: Instant::now(),
+                    requires_response: true,
                 },
                 BatchEvent {
                     event: e3,
                     prompt_tag: "tag-c".into(),
                     received_at: Instant::now(),
+                    requires_response: true,
                 },
             ],
             cancelled_events: vec![],
@@ -2222,6 +2403,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -2245,6 +2427,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -2277,6 +2460,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -2307,6 +2491,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -2334,6 +2519,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -2358,6 +2544,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -2414,6 +2601,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -2452,6 +2640,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -2681,6 +2870,7 @@ mod tests {
             event: make_event("old-msg"),
             received_at: old_time,
             prompt_tag: "test".into(),
+            requires_response: true,
         });
 
         let batch = q.flush_next().expect("flush");
@@ -2779,6 +2969,178 @@ mod tests {
             batch2.events[0].event.content.to_string(),
             requeued_first_content,
             "requeued events should be at the front (oldest), not trimmed"
+        );
+    }
+
+    // ── Retry serialization preserves the whole batch ───────────────────────
+    //
+    // A merged re-prompt carries the events an interrupted turn was already
+    // working on in `cancelled_events`. Retry has to put BOTH buckets back:
+    // restoring only `events` drops the interrupted work, and when that work
+    // is a response-required mention the retry then "succeeds" silently with
+    // the mention gone for good.
+
+    /// Build the merged batch a cancel produces: `cancelled` was interrupted,
+    /// `new` arrived during the turn and triggered the merge.
+    fn merged_batch(ch: Uuid, cancelled: QueuedEvent, new: QueuedEvent) -> FlushBatch {
+        let to_batch_event = |qe: QueuedEvent| BatchEvent {
+            event: qe.event,
+            prompt_tag: qe.prompt_tag,
+            received_at: qe.received_at,
+            requires_response: qe.requires_response,
+        };
+        FlushBatch {
+            channel_id: ch,
+            events: vec![to_batch_event(new)],
+            cancelled_events: vec![to_batch_event(cancelled)],
+            cancel_reason: Some(CancelReason::Steer),
+        }
+    }
+
+    /// The defect trace: an interrupted mention merged with newer passive
+    /// traffic. If retry keeps only `events`, the retry batch is passive-only,
+    /// its next silent turn is legitimately successful, and the mention is
+    /// lost with no error anywhere.
+    #[test]
+    fn test_requeue_preserves_cancelled_response_required_mention() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let mention = make_queued_at(ch, "@agent please answer", Duration::from_secs(2));
+        let mut passive = make_queued_at(ch, "passive chatter", Duration::from_secs(1));
+        passive.requires_response = false;
+        let mention_id = mention.event.id.to_hex();
+        let mention_at = mention.received_at;
+        let passive_id = passive.event.id.to_hex();
+        let passive_at = passive.received_at;
+
+        q.requeue(merged_batch(ch, mention, passive));
+
+        let restored: Vec<(String, bool, Instant)> = q
+            .queues
+            .get(&ch)
+            .expect("both buckets must be restored")
+            .iter()
+            .map(|qe| (qe.event.id.to_hex(), qe.requires_response, qe.received_at))
+            .collect();
+        assert_eq!(
+            restored,
+            vec![
+                (mention_id, true, mention_at),
+                (passive_id, false, passive_at),
+            ],
+            "the cancelled mention must survive retry, keep its response-required \
+             bit and timestamp, and stay ahead of the newer passive event"
+        );
+    }
+
+    /// The reverse merge direction: the newer event is the mention and the
+    /// interrupted one is passive. The passive event is prior prompt content —
+    /// dropping it silently truncates what the agent is re-prompted with.
+    #[test]
+    fn test_requeue_preserves_both_buckets_in_reverse_merge_direction() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let mut passive = make_queued_at(ch, "passive chatter", Duration::from_secs(2));
+        passive.requires_response = false;
+        let mention = make_queued_at(ch, "@agent please answer", Duration::from_secs(1));
+        let passive_id = passive.event.id.to_hex();
+        let mention_id = mention.event.id.to_hex();
+
+        q.requeue(merged_batch(ch, passive, mention));
+
+        let restored: Vec<(String, bool)> = q
+            .queues
+            .get(&ch)
+            .expect("both buckets must be restored")
+            .iter()
+            .map(|qe| (qe.event.id.to_hex(), qe.requires_response))
+            .collect();
+        assert_eq!(
+            restored,
+            vec![(passive_id, false), (mention_id, true)],
+            "the interrupted passive event must survive alongside the mention"
+        );
+    }
+
+    /// `requeue_preserve_timestamps` (pool-exhausted / no-agent reinsertion,
+    /// and the panic-recovery path via `requeue`) shares the same
+    /// whole-batch rule.
+    #[test]
+    fn test_requeue_preserve_timestamps_preserves_cancelled_events() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let cancelled = make_queued_at(ch, "interrupted", Duration::from_secs(2));
+        let new = make_queued_at(ch, "new", Duration::from_secs(1));
+        let cancelled_id = cancelled.event.id.to_hex();
+        let new_id = new.event.id.to_hex();
+
+        q.requeue_preserve_timestamps(merged_batch(ch, cancelled, new));
+
+        let restored: Vec<String> = q
+            .queues
+            .get(&ch)
+            .expect("both buckets must be restored")
+            .iter()
+            .map(|qe| qe.event.id.to_hex())
+            .collect();
+        assert_eq!(restored, vec![cancelled_id, new_id]);
+    }
+
+    /// Reinserting a merged batch into a channel already at the cap must not
+    /// grow the queue past it — the extra bucket is not an exemption.
+    #[test]
+    fn test_requeue_merged_batch_enforces_per_channel_cap() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let cancelled = make_queued_at(ch, "interrupted", Duration::from_secs(2));
+        let new = make_queued_at(ch, "new", Duration::from_secs(1));
+        let cancelled_id = cancelled.event.id.to_hex();
+        for i in 0..MAX_PENDING_PER_CHANNEL {
+            q.push(make_queued(ch, &format!("filler {i}")));
+        }
+
+        q.requeue(merged_batch(ch, cancelled, new));
+
+        assert_eq!(
+            pending_count(&q),
+            MAX_PENDING_PER_CHANNEL,
+            "the cap holds across both buckets"
+        );
+        assert_eq!(
+            q.queues
+                .get(&ch)
+                .unwrap()
+                .front()
+                .unwrap()
+                .event
+                .id
+                .to_hex(),
+            cancelled_id,
+            "the oldest restored event stays at the front"
+        );
+    }
+
+    /// Both buckets count toward the retry budget's dead-letter log and the
+    /// batch handed back to the caller keeps everything it was prompted with,
+    /// so the failure notice is anchored on the real content.
+    #[test]
+    fn test_dead_lettered_merged_batch_returns_both_buckets() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let cancelled = make_queued_at(ch, "interrupted", Duration::from_secs(2));
+        let new = make_queued_at(ch, "new", Duration::from_secs(1));
+        q.set_retry_count_for_test(ch, MAX_RETRIES);
+
+        let dead = q
+            .requeue(merged_batch(ch, cancelled, new))
+            .expect("retry budget is exhausted");
+
+        assert_eq!(dead.events.len(), 1);
+        assert_eq!(dead.cancelled_events.len(), 1);
+        assert_eq!(
+            pending_count(&q),
+            0,
+            "a dead-lettered batch is not requeued"
         );
     }
 
@@ -2969,6 +3331,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3000,6 +3363,7 @@ mod tests {
                 event,
                 prompt_tag: "dm".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3038,6 +3402,7 @@ mod tests {
                 event,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3066,6 +3431,7 @@ mod tests {
                 event,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3110,6 +3476,7 @@ mod tests {
                 event,
                 prompt_tag: "dm".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3159,6 +3526,7 @@ mod tests {
                 event,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3366,6 +3734,7 @@ mod tests {
                 event,
                 prompt_tag: "dm".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3423,6 +3792,7 @@ mod tests {
                 event,
                 prompt_tag: "dm".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3463,6 +3833,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3487,6 +3858,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3510,6 +3882,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3876,6 +4249,7 @@ mod tests {
                 event,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3918,6 +4292,7 @@ mod tests {
                 event,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3952,6 +4327,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -3981,6 +4357,7 @@ mod tests {
                 event,
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -4023,6 +4400,7 @@ mod tests {
                 event,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -4059,6 +4437,7 @@ mod tests {
                 event,
                 prompt_tag: "@mention".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -4095,11 +4474,13 @@ mod tests {
                     event: plain,
                     prompt_tag: "test".into(),
                     received_at: Instant::now(),
+                    requires_response: true,
                 },
                 BatchEvent {
                     event: threaded,
                     prompt_tag: "@mention".into(),
                     received_at: Instant::now(),
+                    requires_response: true,
                 },
             ],
             cancelled_events: vec![],
@@ -4132,11 +4513,13 @@ mod tests {
                     event: threaded,
                     prompt_tag: "@mention".into(),
                     received_at: Instant::now(),
+                    requires_response: true,
                 },
                 BatchEvent {
                     event: plain,
                     prompt_tag: "test".into(),
                     received_at: Instant::now(),
+                    requires_response: true,
                 },
             ],
             cancelled_events: vec![],
@@ -4164,6 +4547,7 @@ mod tests {
                 event: make_event(content),
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -4241,6 +4625,7 @@ mod tests {
             event: make_event("another message"),
             prompt_tag: "test".into(),
             received_at: Instant::now(),
+            requires_response: true,
         });
         assert_eq!(slash_command_for_batch(&multi, &[]), None);
 
@@ -4250,6 +4635,7 @@ mod tests {
             event: make_event("interrupted"),
             prompt_tag: "test".into(),
             received_at: Instant::now(),
+            requires_response: true,
         });
         assert_eq!(slash_command_for_batch(&cancelled, &[]), None);
 
@@ -4265,7 +4651,8 @@ mod tests {
     // Side-table semantics: `mark_native_steer_pending` moves an event out of
     // `queues` into `withheld_native_steer`, making it invisible to
     // `flush_next` / `has_flushable_work` / contiguous drain. `Success` ack
-    // drops it via `remove_event`; `Err` / `PromptCompletedNeutral` ack
+    // moves it to the delivered ledger via `record_delivered_steer`; `Err` /
+    // `PromptCompletedNeutral` ack
     // restores it to the queue front via `release_native_steer`. The
     // `in_flight_deadline` expiry bulk-recovers withheld events so they
     // are never permanently orphaned.
@@ -4446,6 +4833,361 @@ mod tests {
         assert!(q.withheld_native_steer.is_empty());
     }
 
+    // ── Delivered-steer ledger ──────────────────────────────────────────────
+    //
+    // A `Success` ack means the agent *has* the event, not that it answered
+    // it. `record_delivered_steer` parks it with the turn's output epoch at
+    // acceptance; `settle_turn_steers` settles it against the epoch at
+    // termination. Output must arrive strictly after delivery to count.
+
+    /// Build a delivered-steer scenario: `content` is pushed, withheld, then
+    /// recorded as delivered at `accepted_at_epoch`.
+    fn deliver_steer(
+        q: &mut EventQueue,
+        ch: Uuid,
+        qe: QueuedEvent,
+        accepted_at_epoch: u64,
+    ) -> String {
+        let event_id = qe.event.id.to_hex();
+        q.push(qe);
+        assert!(q.mark_native_steer_pending(ch, &event_id));
+        q.record_delivered_steer(ch, &event_id, accepted_at_epoch);
+        assert!(
+            q.withheld_native_steer.is_empty(),
+            "delivery must move the event out of the withheld table"
+        );
+        assert_eq!(pending_count(q), 0, "a delivered event is not dispatchable");
+        event_id
+    }
+
+    /// The incident shape, mid-turn: the agent accepts the steer and then ends
+    /// the turn having produced nothing at all. The event must come back.
+    #[test]
+    fn test_delivered_steer_released_when_turn_produced_nothing() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let event_id = deliver_steer(&mut q, ch, make_queued(ch, "mid-turn mention"), 0);
+
+        assert_eq!(
+            q.settle_turn_steers(ch, 0),
+            1,
+            "a silent turn never answered the steered mention"
+        );
+
+        let batch = q.flush_next().expect("released event must be dispatchable");
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].event.id.to_hex(), event_id);
+    }
+
+    /// The epoch case: the turn spoke, *then* the steer landed, then silence.
+    /// A per-turn boolean would call this answered; the epoch comparison must
+    /// not.
+    #[test]
+    fn test_delivered_steer_released_when_output_only_preceded_delivery() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let event_id = deliver_steer(&mut q, ch, make_queued(ch, "mid-turn mention"), 2);
+
+        assert_eq!(
+            q.settle_turn_steers(ch, 2),
+            1,
+            "output produced before the steer does not answer it"
+        );
+
+        let batch = q.flush_next().expect("released event must be dispatchable");
+        assert_eq!(batch.events[0].event.id.to_hex(), event_id);
+    }
+
+    /// Output after delivery retires the event — redelivering it would show
+    /// the user the same message twice.
+    #[test]
+    fn test_delivered_steer_retired_when_answered_after_delivery() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        deliver_steer(&mut q, ch, make_queued(ch, "mid-turn mention"), 2);
+
+        assert_eq!(
+            q.settle_turn_steers(ch, 3),
+            0,
+            "the agent spoke after the steer landed"
+        );
+        assert_eq!(
+            pending_count(&q),
+            0,
+            "an answered event must not be requeued"
+        );
+        assert!(q.flush_next().is_none());
+    }
+
+    /// Passive traffic steered mid-turn is entitled to silence for the same
+    /// reason a passive batch is.
+    #[test]
+    fn test_delivered_steer_not_response_required_is_retired_unanswered() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let mut qe = make_queued(ch, "passive chatter");
+        qe.requires_response = false;
+        deliver_steer(&mut q, ch, qe, 0);
+
+        assert_eq!(
+            q.settle_turn_steers(ch, 0),
+            0,
+            "nobody asked the agent anything, so silence is correct"
+        );
+        assert_eq!(pending_count(&q), 0);
+    }
+
+    /// Multiple unanswered deliveries return in arrival order at the queue
+    /// front, keeping their original `received_at` so FIFO fairness against
+    /// other channels survives the round trip.
+    #[test]
+    fn test_delivered_steer_release_preserves_fifo_and_received_at() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let e1 = make_queued_at(ch, "e1", Duration::from_millis(30));
+        let e2 = make_queued_at(ch, "e2", Duration::from_millis(20));
+        let e1_at = e1.received_at;
+        let e2_at = e2.received_at;
+        let e1_id = deliver_steer(&mut q, ch, e1, 0);
+        let e2_id = deliver_steer(&mut q, ch, e2, 0);
+
+        assert_eq!(q.settle_turn_steers(ch, 0), 2);
+
+        let released: Vec<(String, Instant)> = q
+            .queues
+            .get(&ch)
+            .expect("queue restored")
+            .iter()
+            .map(|qe| (qe.event.id.to_hex(), qe.received_at))
+            .collect();
+        assert_eq!(
+            released,
+            vec![(e1_id, e1_at), (e2_id, e2_at)],
+            "arrival order and original timestamps must both survive"
+        );
+    }
+
+    /// Releasing into a channel already at the per-channel cap must not grow
+    /// the queue past it — the same backpressure `push` and `requeue` apply.
+    #[test]
+    fn test_delivered_steer_release_enforces_per_channel_cap() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        deliver_steer(&mut q, ch, make_queued(ch, "steered"), 0);
+        for i in 0..MAX_PENDING_PER_CHANNEL {
+            q.push(make_queued(ch, &format!("filler {i}")));
+        }
+        assert_eq!(pending_count(&q), MAX_PENDING_PER_CHANNEL);
+
+        assert_eq!(q.settle_turn_steers(ch, 0), 1);
+
+        assert_eq!(
+            pending_count(&q),
+            MAX_PENDING_PER_CHANNEL,
+            "the cap holds; the newest filler is dropped to make room"
+        );
+        assert_eq!(
+            q.queues.get(&ch).unwrap().front().unwrap().event.content,
+            "steered",
+            "the released event goes to the front, not over the cliff"
+        );
+    }
+
+    /// Acks race against drains and releases. Recording a delivery for an
+    /// event that is no longer withheld must be a no-op, not a resurrection.
+    #[test]
+    fn test_record_delivered_steer_ignores_unknown_event() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+
+        q.record_delivered_steer(ch, "not-an-event-id", 0);
+
+        assert_eq!(q.settle_turn_steers(ch, 0), 0);
+        assert_eq!(pending_count(&q), 0);
+    }
+
+    /// A turn that never reports a result (in-flight deadline expiry) still
+    /// has to settle its ledger, or the event is orphaned forever.
+    #[test]
+    fn test_expiry_releases_delivered_steer_as_unanswered() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let event_id = deliver_steer(&mut q, ch, make_queued(ch, "delivered"), 0);
+
+        q.in_flight_channels.insert(ch);
+        q.in_flight_batch_sizes.insert(ch, 1);
+        q.in_flight_deadlines
+            .insert(ch, Instant::now() - Duration::from_secs(1));
+
+        assert!(
+            q.has_flushable_work(),
+            "expiry must recover the delivered event"
+        );
+        let batch = q.flush_next().expect("recovered event flushes");
+        assert_eq!(batch.events[0].event.id.to_hex(), event_id);
+    }
+
+    /// Leaving a channel discards its delivered ledger along with its queue —
+    /// there is nothing to retry into.
+    #[test]
+    fn test_drain_channel_clears_delivered_ledger() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        deliver_steer(&mut q, ch, make_queued(ch, "delivered"), 0);
+
+        q.drain_channel(ch);
+
+        assert_eq!(
+            q.settle_turn_steers(ch, 0),
+            0,
+            "a removed channel's ledger must be empty"
+        );
+        assert_eq!(pending_count(&q), 0);
+    }
+
+    // ── Late steer acks lose the race with their own turn's result ──────────
+    //
+    // The ack watcher and the prompt result travel on different channels, and
+    // the main loop polls results first, so a `Success` for a turn can be
+    // processed after that turn has already terminated. Terminal settlement
+    // therefore covers the withheld table too, and the late ack — whatever it
+    // says — must find nothing left to act on.
+
+    /// Withhold an event, then settle its turn before the ack arrives. The
+    /// event's delivery state is unknown, so it is released for normal
+    /// dispatch rather than left in a table no turn will ever judge.
+    #[test]
+    fn test_settle_releases_withheld_event_whose_ack_never_arrived() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let qe = make_queued(ch, "mid-turn mention");
+        let event_id = qe.event.id.to_hex();
+        q.push(qe);
+        assert!(q.mark_native_steer_pending(ch, &event_id));
+
+        assert_eq!(
+            q.settle_turn_steers(ch, 1),
+            1,
+            "delivery is unknown, so the event must be released"
+        );
+
+        let batch = q.flush_next().expect("released event must be dispatchable");
+        assert_eq!(batch.events.len(), 1);
+        assert_eq!(batch.events[0].event.id.to_hex(), event_id);
+    }
+
+    /// Passive traffic is released too when its ack is late: unlike a
+    /// *delivered* passive event (known to have reached the agent, so silence
+    /// is a valid answer), an unacked one may never have arrived at all.
+    #[test]
+    fn test_settle_releases_withheld_passive_event() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let mut qe = make_queued(ch, "passive chatter");
+        qe.requires_response = false;
+        let event_id = qe.event.id.to_hex();
+        q.push(qe);
+        assert!(q.mark_native_steer_pending(ch, &event_id));
+
+        assert_eq!(q.settle_turn_steers(ch, 0), 1);
+        assert_eq!(pending_count(&q), 1);
+    }
+
+    /// Thufir's exact ordering regression, at the queue boundary: the turn
+    /// settles first, then the late `Success` ack runs. The event must be
+    /// queued exactly once and held by neither table.
+    #[test]
+    fn test_late_success_ack_after_settlement_is_a_no_op() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let qe = make_queued(ch, "mid-turn mention");
+        let event_id = qe.event.id.to_hex();
+        q.push(qe);
+        assert!(q.mark_native_steer_pending(ch, &event_id));
+        assert_eq!(q.settle_turn_steers(ch, 0), 1);
+
+        assert!(
+            !q.record_delivered_steer(ch, &event_id, 0),
+            "a late ack must report that the event is already settled"
+        );
+
+        assert_eq!(pending_count(&q), 1, "released exactly once");
+        assert!(q.withheld_native_steer.is_empty());
+        assert!(q.delivered_native_steer.is_empty());
+    }
+
+    /// The same for the release-shaped acks (`Err`, `PromptCompletedNeutral`):
+    /// no second copy, and the `false` return is what stops the caller from
+    /// firing a cancel+merge fallback at an unrelated turn.
+    #[test]
+    fn test_late_release_ack_after_settlement_is_a_no_op() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let qe = make_queued(ch, "mid-turn mention");
+        let event_id = qe.event.id.to_hex();
+        q.push(qe);
+        assert!(q.mark_native_steer_pending(ch, &event_id));
+        assert_eq!(q.settle_turn_steers(ch, 0), 1);
+
+        assert!(
+            !q.release_native_steer(ch, &event_id),
+            "a late release ack must report that the event is already settled"
+        );
+
+        assert_eq!(pending_count(&q), 1, "released exactly once");
+    }
+
+    /// A settlement that spans both tables restores arrival order across them,
+    /// not table order — the withheld event here is the older one.
+    #[test]
+    fn test_settle_orders_released_events_across_both_tables_by_arrival() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        let older = make_queued_at(ch, "older withheld", Duration::from_millis(30));
+        let newer = make_queued_at(ch, "newer delivered", Duration::from_millis(20));
+        let older_id = older.event.id.to_hex();
+        // Deliver first: `deliver_steer` asserts the withheld table is empty,
+        // which is exactly the state before the older event is withheld.
+        let newer_id = deliver_steer(&mut q, ch, newer, 0);
+        q.push(older);
+        assert!(q.mark_native_steer_pending(ch, &older_id));
+
+        assert_eq!(q.settle_turn_steers(ch, 0), 2);
+
+        let released: Vec<String> = q
+            .queues
+            .get(&ch)
+            .expect("queue restored")
+            .iter()
+            .map(|qe| qe.event.id.to_hex())
+            .collect();
+        assert_eq!(released, vec![older_id, newer_id]);
+    }
+
+    /// An answered delivered event is still retired when the same settlement
+    /// releases an unacked one — the two tables are judged by their own rules.
+    #[test]
+    fn test_settle_retires_answered_delivery_while_releasing_withheld() {
+        let mut q = EventQueue::new(DedupMode::Queue);
+        let ch = Uuid::new_v4();
+        deliver_steer(&mut q, ch, make_queued(ch, "answered"), 1);
+        let withheld = make_queued(ch, "unacked");
+        let withheld_id = withheld.event.id.to_hex();
+        q.push(withheld);
+        assert!(q.mark_native_steer_pending(ch, &withheld_id));
+
+        assert_eq!(q.settle_turn_steers(ch, 2), 1);
+
+        let released: Vec<String> = q
+            .queues
+            .get(&ch)
+            .expect("queue restored")
+            .iter()
+            .map(|qe| qe.event.id.to_hex())
+            .collect();
+        assert_eq!(released, vec![withheld_id]);
+    }
+
     // ── format_prompt: agent_canvas ─────────────────────────────────────────
 
     #[test]
@@ -4458,6 +5200,7 @@ mod tests {
                 event: make_event("hi"),
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -4487,6 +5230,7 @@ mod tests {
                 event: make_event("hi"),
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,
@@ -4515,6 +5259,7 @@ mod tests {
                 event: make_event("hi"),
                 prompt_tag: "test".into(),
                 received_at: Instant::now(),
+                requires_response: true,
             }],
             cancelled_events: vec![],
             cancel_reason: None,

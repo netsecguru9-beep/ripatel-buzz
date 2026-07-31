@@ -211,6 +211,37 @@ pub struct AcpClient {
     /// deltas. Both goose and buzz-agent emit this notification; goose gates
     /// on client capability advertisement, buzz-agent emits unconditionally.
     goose_usage: UsageTracker,
+    /// How many times the current turn has produced something an observer
+    /// would call work: a non-empty `agent_message_chunk`, or a tool call
+    /// that reported completion without an error flag.
+    ///
+    /// Incremented by [`handle_session_update`](Self::handle_session_update)
+    /// and reset to 0 at the top of every `session/prompt`. This is a counter
+    /// rather than a flag because dead-turn classification is per *delivered
+    /// event*, not per turn: an event injected mid-turn by a native steer is
+    /// only answered if output arrives **after** its delivery. Comparing the
+    /// counter read at delivery against the counter at turn end distinguishes
+    /// "the agent spoke, then went silent on the new message" from "the agent
+    /// spoke after being steered". A bare boolean cannot express that: output
+    /// produced before the steer would mask the silence after it.
+    ///
+    /// Read by the pool after a turn returns `end_turn`; see
+    /// [`crate::pool::is_dead_turn`].
+    turn_output_epoch: u64,
+}
+
+/// Whether a `tool_call` / `tool_call_update` payload reports a tool that
+/// finished its work successfully.
+///
+/// A tool call counts as work only when it completed AND the agent did not
+/// flag the result as an error. buzz-agent reports a rejected call as
+/// `completed` with `rawOutput.isError` set (`crates/buzz-agent/src/agent.rs`
+/// `emit_completed`), which is exactly the shape of a turn that accomplished
+/// nothing. Shared by both arms because the ACP schema allows either event to
+/// carry the terminal status.
+fn tool_call_succeeded(update: &serde_json::Value) -> bool {
+    update.get("status").and_then(|v| v.as_str()) == Some("completed")
+        && update["rawOutput"]["isError"] != true
 }
 
 /// Recursively merge `overlay` into `base`, with `overlay` winning on scalar/shape
@@ -550,6 +581,7 @@ impl AcpClient {
             steering_supported: false,
             steer_rx: None,
             goose_usage: UsageTracker::default(),
+            turn_output_epoch: 0,
         })
     }
 
@@ -604,7 +636,7 @@ impl AcpClient {
             .pointer("/_meta/steering/supported")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        tracing::debug!(target: "acp::init", "initialize response: {result}");
+        tracing::debug!(target: "buzz_acp::acp::init", "initialize response: {result}");
         Ok(result)
     }
 
@@ -648,7 +680,7 @@ impl AcpClient {
             .as_str()
             .ok_or_else(|| AcpError::Protocol("session/new response missing sessionId".into()))?
             .to_owned();
-        tracing::info!(target: "acp::session", "session created: {session_id}");
+        tracing::info!(target: "buzz_acp::acp::session", "session created: {session_id}");
         Ok(SessionNewResponse {
             session_id,
             raw: result,
@@ -755,6 +787,10 @@ impl AcpClient {
         let hard_deadline = tokio::time::Instant::now() + max_duration;
         self.current_hard_deadline = Some(hard_deadline);
 
+        // Reset before the prompt is written so nothing a previous turn (or
+        // session setup) emitted can vouch for this one.
+        self.turn_output_epoch = 0;
+
         // Mark the usage tracker as in-flight for this turn BEFORE sending the
         // prompt so that any setup notifications recorded earlier are not
         // misattributed to this turn.
@@ -771,7 +807,7 @@ impl AcpClient {
             "params": params,
         });
 
-        tracing::debug!(target: "acp::wire", "→ {}", &serde_json::to_string(&msg).unwrap_or_default());
+        tracing::debug!(target: "buzz_acp::acp::wire", "→ {}", &serde_json::to_string(&msg).unwrap_or_default());
         if let Err(e) = self.write_ndjson(&msg).await {
             self.last_prompt_id = None;
             self.current_hard_deadline = None;
@@ -825,6 +861,25 @@ impl AcpClient {
     /// Returns `true` if a `session/prompt` request is currently in flight.
     pub fn has_in_flight_prompt(&self) -> bool {
         self.last_prompt_id.is_some()
+    }
+
+    /// How much observable work the current turn has produced so far — a
+    /// monotonic count of non-empty assistant message chunks and tool calls
+    /// that completed without an error flag.
+    ///
+    /// Read at two points: when a mid-turn steer is accepted (to remember what
+    /// the turn had produced *before* the new event was delivered) and after
+    /// the prompt returns. Equal readings mean nothing was produced in between,
+    /// which is what makes a delivered event unanswered. Each prompt resets it
+    /// to 0, so a reading is only comparable within one turn. See
+    /// [`turn_output_epoch`](Self::turn_output_epoch) for why this is a counter.
+    pub fn turn_output_epoch(&self) -> u64 {
+        self.turn_output_epoch
+    }
+
+    /// Record one unit of observable work for the current turn.
+    fn record_output(&mut self) {
+        self.turn_output_epoch = self.turn_output_epoch.saturating_add(1);
     }
 
     /// Most recently observed goose `_meta.goose.activeRunId` from a
@@ -993,7 +1048,7 @@ impl AcpClient {
                 let response = permission_response_cancelled(&perm_id);
                 self.write_ndjson(&response).await?;
                 tracing::debug!(
-                    target: "acp::cancel",
+                    target: "buzz_acp::acp::cancel",
                     "responded cancelled to pending permission id={perm_id}"
                 );
             }
@@ -1003,7 +1058,7 @@ impl AcpClient {
 
         // Step 2: send session/cancel notification (no id)
         self.session_cancel(session_id).await?;
-        tracing::info!(target: "acp::cancel", "sent session/cancel for {session_id}");
+        tracing::info!(target: "buzz_acp::acp::cancel", "sent session/cancel for {session_id}");
         // Use a fixed 30s idle timeout during cleanup — the cancel notification
         // needs time to propagate and the agent may go silent while winding down.
         // The separate hard_deadline bounds agents that keep producing output
@@ -1071,7 +1126,7 @@ impl AcpClient {
             "params": params,
         });
 
-        tracing::debug!(target: "acp::wire", "→ {}", &serde_json::to_string(&msg).unwrap_or_default());
+        tracing::debug!(target: "buzz_acp::acp::wire", "→ {}", &serde_json::to_string(&msg).unwrap_or_default());
 
         // Wrap write + read in a single timeout so a hung agent can't block forever.
         // We cannot use an async block that borrows `self` mutably across two awaits
@@ -1113,7 +1168,7 @@ impl AcpClient {
                 Err(_) | Ok(None) => break,
                 Ok(Some(Ok(_))) => {
                     // Consumed one buffered line; loop to drain more.
-                    tracing::debug!(target: "acp::wire", "drained stale buffered line");
+                    tracing::debug!(target: "buzz_acp::acp::wire", "drained stale buffered line");
                 }
                 Ok(Some(Err(_))) => break,
             }
@@ -1136,7 +1191,7 @@ impl AcpClient {
             "params": params,
         });
 
-        tracing::debug!(target: "acp::wire", "→ (notification) {}", &serde_json::to_string(&msg).unwrap_or_default());
+        tracing::debug!(target: "buzz_acp::acp::wire", "→ (notification) {}", &serde_json::to_string(&msg).unwrap_or_default());
         self.write_ndjson(&msg).await?;
         Ok(())
     }
@@ -1178,7 +1233,7 @@ impl AcpClient {
             }
 
             // Only log and reset idle after we have a valid non-empty line.
-            tracing::debug!(target: "acp::wire", "← {trimmed}");
+            tracing::debug!(target: "buzz_acp::acp::wire", "← {trimmed}");
 
             let msg: serde_json::Value = match serde_json::from_str(trimmed) {
                 Ok(v) => v,
@@ -1191,7 +1246,7 @@ impl AcpClient {
                         }),
                     );
                     tracing::warn!(
-                        target: "acp::wire",
+                        target: "buzz_acp::acp::wire",
                         "failed to parse line as JSON: {e} — skipping"
                     );
                     continue;
@@ -1237,7 +1292,7 @@ impl AcpClient {
                             // agent process is dead and continuing would hang.
                             self.write_ndjson(&err_resp).await?;
                         }
-                        tracing::debug!(target: "acp::wire", "ignoring unknown method: {other}");
+                        tracing::debug!(target: "buzz_acp::acp::wire", "ignoring unknown method: {other}");
                     }
                 }
             }
@@ -1423,7 +1478,7 @@ impl AcpClient {
                                 "params": params,
                             });
                             tracing::debug!(
-                                target: "acp::wire",
+                                target: "buzz_acp::acp::wire",
                                 "→ {}",
                                 serde_json::to_string(&msg).unwrap_or_default()
                             );
@@ -1501,7 +1556,7 @@ impl AcpClient {
                         continue;
                     }
 
-                    tracing::debug!(target: "acp::wire", "← {trimmed}");
+                    tracing::debug!(target: "buzz_acp::acp::wire", "← {trimmed}");
 
                     let msg: serde_json::Value = match serde_json::from_str(trimmed) {
                         Ok(v) => v,
@@ -1514,7 +1569,7 @@ impl AcpClient {
                                 }),
                             );
                             tracing::warn!(
-                                target: "acp::wire",
+                                target: "buzz_acp::acp::wire",
                                 "failed to parse line as JSON: {e} — skipping"
                             );
                             continue;
@@ -1586,11 +1641,27 @@ impl AcpClient {
                                                 // so leave it alone and let the
                                                 // prompt response land on its
                                                 // original budget.
+                                                //
+                                                // The epoch is still reported.
+                                                // The detached turn streams its
+                                                // updates over this same
+                                                // connection, so output it
+                                                // produces before the awaited
+                                                // response lands does advance
+                                                // the epoch and retires the
+                                                // event. If nothing is observed,
+                                                // the event is redelivered —
+                                                // a visible duplicate is the
+                                                // right side to err on against
+                                                // the silent loss this ledger
+                                                // exists to close.
                                                 tracing::info!(
                                                     "steer accepted as {STEER_OUTCOME_STARTED_NEW_TURN}: \
                                                      awaited turn had ended — hard deadline not renewed"
                                                 );
-                                                crate::pool::SteerAck::Success
+                                                crate::pool::SteerAck::Success {
+                                                    output_epoch: self.turn_output_epoch,
+                                                }
                                             }
                                             Some(_) => {
                                                 let renew_now = Instant::now();
@@ -1602,7 +1673,9 @@ impl AcpClient {
                                                         "steer success: renewed hard deadline ({max_duration:?} from now)"
                                                     );
                                                 }
-                                                crate::pool::SteerAck::Success
+                                                crate::pool::SteerAck::Success {
+                                                    output_epoch: self.turn_output_epoch,
+                                                }
                                             }
                                             None => {
                                                 // Report the raw string when
@@ -1681,7 +1754,7 @@ impl AcpClient {
                                     // agent process is dead and continuing would hang.
                                     self.write_ndjson(&err_resp).await?;
                                 }
-                                tracing::debug!(target: "acp::wire", "ignoring unknown method: {other}");
+                                tracing::debug!(target: "buzz_acp::acp::wire", "ignoring unknown method: {other}");
                             }
                         }
                     }
@@ -1714,7 +1787,11 @@ impl AcpClient {
         match update_type {
             "agent_message_chunk" => {
                 if let Some(text) = update["content"]["text"].as_str() {
-                    tracing::info!(target: "acp::stream", "{text}");
+                    // Whitespace-only chunks are formatting, not an answer.
+                    if !text.trim().is_empty() {
+                        self.record_output();
+                    }
+                    tracing::info!(target: "buzz_acp::acp::stream", "{text}");
                 }
                 false
             }
@@ -1727,7 +1804,14 @@ impl AcpClient {
                     .get("kind")
                     .and_then(|v| v.as_str())
                     .unwrap_or("unknown");
-                tracing::info!(target: "acp::tool", "tool_call: {title} ({kind})");
+                // The ACP schema permits a tool call to be reported complete in
+                // its very first event, so the initial `tool_call` can itself
+                // carry successful work. Counting it here keeps a connector that
+                // never sends a follow-up `tool_call_update` from looking dead.
+                if tool_call_succeeded(update) {
+                    self.record_output();
+                }
+                tracing::info!(target: "buzz_acp::acp::tool", "tool_call: {title} ({kind})");
                 true
             }
             "tool_call_update" => {
@@ -1736,16 +1820,19 @@ impl AcpClient {
                     .and_then(|v| v.as_str())
                     .unwrap_or("?");
                 let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-                tracing::info!(target: "acp::tool", "tool_call_update: {tool_id} → {status}");
+                if tool_call_succeeded(update) {
+                    self.record_output();
+                }
+                tracing::info!(target: "buzz_acp::acp::tool", "tool_call_update: {tool_id} → {status}");
                 false
             }
             "plan" => {
-                tracing::info!(target: "acp::plan", "plan update received");
+                tracing::info!(target: "buzz_acp::acp::plan", "plan update received");
                 false
             }
             "agent_thought_chunk" => {
                 if let Some(text) = update["content"]["text"].as_str() {
-                    tracing::debug!(target: "acp::thought", "{text}");
+                    tracing::debug!(target: "buzz_acp::acp::thought", "{text}");
                 }
                 false
             }
@@ -1757,7 +1844,7 @@ impl AcpClient {
                     .map(|cmds| cmds.iter().filter_map(|c| c["name"].as_str()).collect())
                     .unwrap_or_default();
                 tracing::info!(
-                    target: "acp::update",
+                    target: "buzz_acp::acp::update",
                     "available_commands_update: {} commands [{}]",
                     names.len(),
                     names.join(", ")
@@ -1782,14 +1869,14 @@ impl AcpClient {
                     match goose_meta.get("activeRunId") {
                         Some(serde_json::Value::String(run_id)) => {
                             tracing::debug!(
-                                target: "acp::update",
+                                target: "buzz_acp::acp::update",
                                 "session_info_update: activeRunId={run_id}"
                             );
                             self.active_run_id = Some(run_id.clone());
                         }
                         Some(serde_json::Value::Null) => {
                             tracing::debug!(
-                                target: "acp::update",
+                                target: "buzz_acp::acp::update",
                                 "session_info_update: activeRunId cleared"
                             );
                             self.active_run_id = None;
@@ -1802,7 +1889,7 @@ impl AcpClient {
             }
             "keepalive" => false,
             other => {
-                tracing::debug!(target: "acp::update", "session/update: {other}");
+                tracing::debug!(target: "buzz_acp::acp::update", "session/update: {other}");
                 false
             }
         }
@@ -1820,7 +1907,7 @@ impl AcpClient {
             Some(p) => p,
             None => {
                 tracing::debug!(
-                    target: "acp::usage",
+                    target: "buzz_acp::acp::usage",
                     "_goose/unstable/session/update: missing params"
                 );
                 return;
@@ -1830,7 +1917,7 @@ impl AcpClient {
             Ok(notif) => {
                 if let GooseSessionUpdateVariant::UsageUpdate(payload) = &notif.update {
                     tracing::debug!(
-                        target: "acp::usage",
+                        target: "buzz_acp::acp::usage",
                         session_id = %notif.session_id,
                         input = payload.accumulated_input_tokens,
                         output = payload.accumulated_output_tokens,
@@ -1846,7 +1933,7 @@ impl AcpClient {
             }
             Err(e) => {
                 tracing::debug!(
-                    target: "acp::usage",
+                    target: "buzz_acp::acp::usage",
                     "_goose/unstable/session/update: deserialization error: {e}"
                 );
             }
@@ -1879,7 +1966,7 @@ impl AcpClient {
             .ok_or_else(|| AcpError::Protocol("permission request missing options".into()))?;
 
         tracing::debug!(
-            target: "acp::permission",
+            target: "buzz_acp::acp::permission",
             "session/request_permission id={id}, {} options",
             options.len()
         );
@@ -1894,14 +1981,14 @@ impl AcpClient {
                 .as_str()
                 .ok_or_else(|| AcpError::Protocol("allow_once option missing optionId".into()))?;
             tracing::info!(
-                target: "acp::permission",
+                target: "buzz_acp::acp::permission",
                 "auto-approving permission id={id} with allow_once optionId={option_id:?}"
             );
             permission_response_selected(&id, option_id)
         } else {
             // No allow_once — fall back to reject_once.
             tracing::warn!(
-                target: "acp::permission",
+                target: "buzz_acp::acp::permission",
                 "no allow_once option found in permission request id={id}, falling back to reject_once"
             );
             let reject = options
@@ -3526,6 +3613,210 @@ mod tests {
         );
     }
 
+    // ── Per-turn output tracking ─────────────────────────────────────────
+    //
+    // `turn_output_epoch` is what tells the pool a channel turn answered with
+    // nothing, and what tells it whether a mid-turn steered event was answered
+    // *after* it arrived. These pin the discriminations that matter: a
+    // rejected tool call reports `completed` with `rawOutput.isError` (the
+    // exact shape of the turn this counter exists to catch), a thought chunk
+    // is reasoning rather than an answer, and either tool-call event may carry
+    // the terminal status.
+
+    /// Build a `session/update` notification for a tool call, as either the
+    /// initial `tool_call` or a follow-up `tool_call_update`.
+    fn tool_call_msg(
+        session_update: &str,
+        status: &str,
+        is_error: Option<bool>,
+    ) -> serde_json::Value {
+        let mut update = serde_json::json!({
+            "sessionUpdate": session_update,
+            "toolCallId": "call-1",
+            "status": status,
+        });
+        if let Some(flag) = is_error {
+            update["rawOutput"] = serde_json::json!({ "isError": flag });
+        }
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "test-session", "update": update },
+        })
+    }
+
+    /// Build a `session/update` notification carrying a text chunk of
+    /// `chunk_type` (`agent_message_chunk` or `agent_thought_chunk`).
+    fn text_chunk_msg(chunk_type: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "test-session",
+                "update": {
+                    "sessionUpdate": chunk_type,
+                    "content": { "type": "text", "text": text },
+                },
+            },
+        })
+    }
+
+    #[tokio::test]
+    async fn turn_output_starts_at_zero_and_message_chunk_advances_it() {
+        let mut client = spawn_inert_client().await;
+        assert_eq!(
+            client.turn_output_epoch(),
+            0,
+            "a client that has never prompted has produced nothing"
+        );
+
+        let _ = client.handle_session_update(&text_chunk_msg("agent_message_chunk", "here you go"));
+
+        assert_eq!(
+            client.turn_output_epoch(),
+            1,
+            "an assistant message chunk is output"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_output_counts_each_message_chunk() {
+        // The epoch must advance per output event, not saturate at "some" —
+        // that is what lets a steer accepted at epoch N be told apart from
+        // output produced after it.
+        let mut client = spawn_inert_client().await;
+
+        for _ in 0..3 {
+            let _ = client.handle_session_update(&text_chunk_msg("agent_message_chunk", "chunk"));
+        }
+
+        assert_eq!(
+            client.turn_output_epoch(),
+            3,
+            "each chunk advances the epoch"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_output_ignores_blank_message_chunk() {
+        let mut client = spawn_inert_client().await;
+
+        let _ = client.handle_session_update(&text_chunk_msg("agent_message_chunk", "  \n "));
+
+        assert_eq!(
+            client.turn_output_epoch(),
+            0,
+            "a whitespace-only chunk is formatting, not an answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_output_ignores_thought_chunk() {
+        let mut client = spawn_inert_client().await;
+
+        let _ = client.handle_session_update(&text_chunk_msg("agent_thought_chunk", "thinking…"));
+
+        assert_eq!(
+            client.turn_output_epoch(),
+            0,
+            "reasoning the user never sees is not output"
+        );
+    }
+
+    #[tokio::test]
+    async fn turn_output_advanced_by_clean_completed_tool_call() {
+        // Both wire shapes: ACP allows the initial `tool_call` to carry the
+        // terminal status, so a connector that never sends a follow-up
+        // `tool_call_update` still did real work.
+        for session_update in ["tool_call", "tool_call_update"] {
+            let mut client = spawn_inert_client().await;
+
+            let _ = client.handle_session_update(&tool_call_msg(
+                session_update,
+                "completed",
+                Some(false),
+            ));
+
+            assert_eq!(
+                client.turn_output_epoch(),
+                1,
+                "{session_update} that completed cleanly is work"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_output_advanced_by_completed_tool_call_without_raw_output() {
+        // Agents that omit `rawOutput` entirely still report real work —
+        // absence of an error flag must not read as an error.
+        for session_update in ["tool_call", "tool_call_update"] {
+            let mut client = spawn_inert_client().await;
+
+            let _ = client.handle_session_update(&tool_call_msg(session_update, "completed", None));
+
+            assert_eq!(
+                client.turn_output_epoch(),
+                1,
+                "{session_update} completed with no rawOutput must count"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_output_not_advanced_by_errored_or_unfinished_tool_calls() {
+        // The three shapes a fruitless tool call takes on the wire, in both
+        // events. The first is turn 2 of the incident: buzz-agent reports an
+        // MCP rejection as `completed` with `rawOutput.isError`.
+        for session_update in ["tool_call", "tool_call_update"] {
+            for (status, is_error) in [
+                ("completed", Some(true)),
+                ("failed", None),
+                ("in_progress", None),
+            ] {
+                let mut client = spawn_inert_client().await;
+
+                let _ =
+                    client.handle_session_update(&tool_call_msg(session_update, status, is_error));
+
+                assert_eq!(
+                    client.turn_output_epoch(),
+                    0,
+                    "{session_update} status={status} isError={is_error:?} must not count as output"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn turn_output_resets_when_a_new_prompt_starts() {
+        // A productive turn must not vouch for the turn after it. Drives the
+        // real `session_prompt_*` entry point (against an agent that never
+        // answers) so the reset is pinned where production clears it, not in
+        // a hand-rolled reset.
+        let mut client = spawn_script("sleep 5").await;
+        let _ = client.handle_session_update(&text_chunk_msg("agent_message_chunk", "turn 1 said"));
+        assert_eq!(client.turn_output_epoch(), 1, "precondition: turn 1 spoke");
+
+        let result = client
+            .session_prompt_with_idle_timeout(
+                "test-session",
+                "turn 2",
+                std::time::Duration::from_millis(150),
+                std::time::Duration::from_secs(5),
+            )
+            .await;
+
+        assert!(
+            matches!(result, Err(AcpError::IdleTimeout(_))),
+            "silent agent must idle out, got {result:?}"
+        );
+        assert_eq!(
+            client.turn_output_epoch(),
+            0,
+            "turn 2 must start with a clean slate"
+        );
+    }
+
     // ── Goose-native steer arm tests ──────────────────────────────────────
     //
     // These exercise the seam between `install_steer_rx` and the read
@@ -3670,7 +3961,7 @@ mod tests {
             .await
             .expect("ack oneshot must have received a SteerAck");
         match ack {
-            crate::pool::SteerAck::Success => {}
+            crate::pool::SteerAck::Success { .. } => {}
             other => panic!("expected SteerAck::Success, got {other:?}"),
         }
     }
@@ -3731,7 +4022,7 @@ mod tests {
             .await
             .expect("ack oneshot must have received a SteerAck");
         match ack {
-            crate::pool::SteerAck::Success => {}
+            crate::pool::SteerAck::Success { .. } => {}
             other => panic!("expected SteerAck::Success, got {other:?}"),
         }
     }
@@ -3915,7 +4206,7 @@ mod tests {
             "_session/steering must not carry expectedRunId; wrote: {written}"
         );
         assert!(
-            matches!(ack, crate::pool::SteerAck::Success),
+            matches!(ack, crate::pool::SteerAck::Success { .. }),
             "injected outcome must ack Success, got {ack:?}"
         );
     }
@@ -3947,7 +4238,7 @@ mod tests {
         // no `outcome`) — the OutcomeRejected guard applies only to
         // `_session/steering`.
         assert!(
-            matches!(ack, crate::pool::SteerAck::Success),
+            matches!(ack, crate::pool::SteerAck::Success { .. }),
             "goose success result must ack Success, got {ack:?}"
         );
     }
@@ -3981,8 +4272,9 @@ mod tests {
     /// Test 8: **codex `extMethod` silent-loss regression guard.** codex-acp's
     /// ext dispatcher answers unrecognized methods with a bare `{}` — a
     /// JSON-RPC *success*, not `-32601` (`src/CodexAcpServer.ts:255-258`).
-    /// Buzz maps `SteerAck::Success` to `queue.remove_event`, so decoding
-    /// `{}` as success would delete the user's message with no error, no
+    /// Buzz maps `SteerAck::Success` to `queue.record_delivered_steer`, which
+    /// takes the event out of normal dispatch, so decoding `{}` as success
+    /// would stop redelivering the user's message with no error, no
     /// fallback, and no log. An absent `outcome` must therefore be a
     /// rejection, which releases the event and fires cancel+merge.
     #[tokio::test]
@@ -4052,7 +4344,7 @@ mod tests {
         assert_eq!(result.unwrap()["done"], serde_json::json!(true));
         let ack = ack_rx.await.expect("ack must be received");
         assert!(
-            matches!(ack, crate::pool::SteerAck::Success),
+            matches!(ack, crate::pool::SteerAck::Success { .. }),
             "injected must ack Success, got {ack:?}"
         );
     }
@@ -4109,7 +4401,7 @@ mod tests {
         // rather than released — hence Success, not an Err.
         let ack = ack_rx.await.expect("ack must be received");
         assert!(
-            matches!(ack, crate::pool::SteerAck::Success),
+            matches!(ack, crate::pool::SteerAck::Success { .. }),
             "startedNewTurn is a delivery success, got {ack:?}"
         );
     }
