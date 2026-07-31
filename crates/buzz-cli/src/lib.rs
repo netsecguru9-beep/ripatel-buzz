@@ -2,6 +2,7 @@ pub mod agent_management;
 mod client;
 mod commands;
 mod error;
+mod managed_agent_publish;
 mod validate;
 
 use clap::{Parser, Subcommand};
@@ -173,6 +174,33 @@ pub enum OutputFormat {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Stream channel events over WebSocket (NDJSON on stdout) — external agents (#2663)
+    #[command(
+        after_help = "Requires BUZZ_PRIVATE_KEY and BUZZ_RELAY_URL. NIP-42 AUTH over WS.
+
+Filters (need at least one): --channel UUID (repeatable), --mentions-of-me.
+Optional: --kinds, --webhook URL, --no-reconnect.
+
+OpenClaw: buzz listen --channel $CHANNEL --mentions-of-me | jq -c .
+Docs: docs/cli-external-agents.md (30177 schema + compact fields)."
+    )]
+    Listen {
+        /// Channel UUID to subscribe (repeatable)
+        #[arg(long = "channel")]
+        channels: Vec<String>,
+        /// Subscribe to events that p-tag this identity
+        #[arg(long, default_value_t = false)]
+        mentions_of_me: bool,
+        /// Comma-separated Nostr kinds (default: messages get defaults)
+        #[arg(long)]
+        kinds: Option<String>,
+        /// Optional webhook URL — POST each event JSON body
+        #[arg(long)]
+        webhook: Option<String>,
+        /// Disable automatic reconnect with exponential backoff
+        #[arg(long, default_value_t = false)]
+        no_reconnect: bool,
+    },
     /// Draft owner-reviewed agent creation and updates
     #[command(subcommand)]
     Agents(AgentsCmd),
@@ -242,6 +270,8 @@ enum Cmd {
 pub enum RespondToArg {
     #[value(name = "owner-only")]
     OwnerOnly,
+    #[value(name = "allowlist")]
+    Allowlist,
     #[value(name = "anyone")]
     Anyone,
 }
@@ -250,6 +280,7 @@ impl RespondToArg {
     fn to_wire(self) -> String {
         match self {
             Self::OwnerOnly => "owner-only",
+            Self::Allowlist => "allowlist",
             Self::Anyone => "anyone",
         }
         .to_string()
@@ -330,6 +361,19 @@ buzz agents unarchive <PUBKEY> --reason returned")]
         reason: Option<String>,
         /// Optional human-readable note (not parsed for authorization)
         #[arg(long, default_value = "")]
+        content: String,
+    },
+    /// Headless publish kind:30177 managed-agent definition (directory registration)
+    #[command(
+        name = "publish",
+        after_help = "Signs and POSTs a NIP-33 parameterized replaceable kind:30177 as the CLI\nidentity (owner). d-tag = agent pubkey. Content MUST include name, parallelism,\nand respond_to (owner-only|allowlist|anyone). Relay does not validate content —\nthis command does client-side so the desktop directory can parse the entry.\n\nExample:\n  buzz agents publish --agent-pubkey <64hex> --content '{\"name\":\"OpenClaw\",\"parallelism\":1,\"respond_to\":\"owner-only\"}'\n  echo '{...}' | buzz agents publish --agent-pubkey <64hex> --content -\n\nSchema: docs/cli-external-agents.md"
+    )]
+    Publish {
+        /// Agent identity pubkey (64-hex) — d-tag of the 30177
+        #[arg(long)]
+        agent_pubkey: String,
+        /// JSON content body or '-' for stdin
+        #[arg(long)]
         content: String,
     },
     /// Read the relay's current NIP-IA archive snapshot (kind 13535)
@@ -803,6 +847,12 @@ pub enum DmsCmd {
 
 #[derive(Subcommand)]
 pub enum UsersCmd {
+    /// Print the CLI identity derived from BUZZ_PRIVATE_KEY (no relay round-trip)
+    ///
+    /// External agents (OpenClaw, custom bridges) hold a private key but often
+    /// need their own pubkey without embedding secp256k1. Refs #2663 gap #1.
+    #[command(name = "me", alias = "whoami")]
+    Me,
     /// Look up user profiles by pubkey or name
     Get {
         /// User pubkey(s) to look up (64-char hex). Omit for your own profile
@@ -1806,6 +1856,23 @@ async fn run(cli: Cli) -> Result<(), CliError> {
     let client = BuzzClient::new(relay_url, keys, auth_tag, auth_tag_json)?;
 
     match cli.command {
+        Cmd::Listen {
+            channels,
+            mentions_of_me,
+            kinds,
+            webhook,
+            no_reconnect,
+        } => {
+            commands::listen::cmd_listen(
+                &client,
+                channels,
+                mentions_of_me,
+                kinds,
+                webhook,
+                !no_reconnect,
+            )
+            .await
+        }
         Cmd::Agents(sub) => commands::agents::dispatch(sub, &client).await,
         Cmd::Messages(sub) => commands::messages::dispatch(sub, &client, &cli.format).await,
         Cmd::Channels(sub) => commands::channels::dispatch(sub, &client, &cli.format).await,
@@ -1875,6 +1942,7 @@ mod tests {
             "emoji",
             "feed",
             "issues",
+            "listen",
             "media",
             "mem",
             "messages",
@@ -1937,6 +2005,7 @@ mod tests {
                 "archived",
                 "draft-create",
                 "draft-update",
+                "publish",
                 "unarchive"
             ]
         );
@@ -1988,6 +2057,7 @@ mod tests {
             names(&cmd, "users"),
             vec![
                 "get",
+                "me",
                 "presence",
                 "set-presence",
                 "set-profile",
@@ -2063,7 +2133,7 @@ mod tests {
     #[test]
     fn subcommand_counts_are_stable() {
         let expected: Vec<(&str, usize)> = vec![
-            ("agents", 5),
+            ("agents", 6),
             ("canvas", 2),
             ("channels", 16),
             ("dms", 4),
@@ -2079,7 +2149,7 @@ mod tests {
             ("repos", 5),
             ("social", 7),
             ("upload", 1),
-            ("users", 5),
+            ("users", 6),
             ("workflows", 8),
         ];
 
