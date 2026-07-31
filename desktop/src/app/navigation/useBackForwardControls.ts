@@ -4,7 +4,13 @@ import {
   useRouter,
   useRouterState,
 } from "@tanstack/react-router";
+import { isTauri } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
+import {
+  matchBackForwardChord,
+  matchBackForwardMouseButton,
+} from "@/app/navigation/backForwardChords";
 import { isMacPlatform } from "@/shared/lib/platform";
 import { trimMapToSize } from "@/shared/lib/trimMapToSize";
 
@@ -13,19 +19,6 @@ type RouterHistoryState = {
   __TSR_key?: string;
   key?: string;
 };
-
-function isEditableTarget(target: EventTarget | null): boolean {
-  if (!(target instanceof HTMLElement)) {
-    return false;
-  }
-
-  return (
-    target.isContentEditable ||
-    target.closest(
-      'input, textarea, select, [contenteditable=""], [contenteditable="true"]',
-    ) !== null
-  );
-}
 
 export function useBackForwardControls() {
   const router = useRouter();
@@ -81,50 +74,86 @@ export function useBackForwardControls() {
   }, [canGoForward, router.history]);
 
   const handleKeyDown = React.useEffectEvent((event: KeyboardEvent) => {
-    if (isEditableTarget(event.target)) {
-      return;
-    }
+    // Note: the chords deliberately fire even when focus is inside an
+    // editable element. The composer autofocuses on every channel switch
+    // (`useComposerAutofocus`), so in steady state focus almost always
+    // lives in a contenteditable — an editable-target guard here made the
+    // shortcuts effectively dead (#3775). Safe because neither ⌘[ / ⌘]
+    // (macOS) nor Alt+←/→ (Windows/Linux) carry text-editing semantics,
+    // and the TipTap editor binds no conflicting shortcuts.
+    const direction = matchBackForwardChord(event, isMacPlatform());
 
-    const isMac = isMacPlatform();
-    const isBackShortcut = isMac
-      ? event.metaKey &&
-        !event.ctrlKey &&
-        !event.altKey &&
-        !event.shiftKey &&
-        (event.key === "[" || event.code === "BracketLeft")
-      : event.altKey &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.shiftKey &&
-        event.key === "ArrowLeft";
-    const isForwardShortcut = isMac
-      ? event.metaKey &&
-        !event.ctrlKey &&
-        !event.altKey &&
-        !event.shiftKey &&
-        (event.key === "]" || event.code === "BracketRight")
-      : event.altKey &&
-        !event.metaKey &&
-        !event.ctrlKey &&
-        !event.shiftKey &&
-        event.key === "ArrowRight";
-
-    if (isBackShortcut) {
+    if (direction === "back") {
       event.preventDefault();
       goBack();
       return;
     }
 
-    if (isForwardShortcut) {
+    if (direction === "forward") {
       event.preventDefault();
+      goForward();
+    }
+  });
+
+  const handleMouseUp = React.useEffectEvent((event: MouseEvent) => {
+    // Mouse X1/X2 (back/forward) buttons, matching browser behavior.
+    // WebKit does not navigate on these natively, so this is the only
+    // handler; fires regardless of focus for the same reason as the chords.
+    const direction = matchBackForwardMouseButton(event);
+
+    if (direction === "back") {
+      event.preventDefault();
+      goBack();
+      return;
+    }
+
+    if (direction === "forward") {
+      event.preventDefault();
+      goForward();
+    }
+  });
+
+  const handleMouseNav = React.useEffectEvent((direction: string) => {
+    if (direction === "back") {
+      goBack();
+      return;
+    }
+
+    if (direction === "forward") {
       goForward();
     }
   });
 
   React.useEffect(() => {
     window.addEventListener("keydown", handleKeyDown);
+    // Only listen for mouse buttons inside Tauri: in a plain browser
+    // context (dev server, e2e) the browser itself navigates on X1/X2, so
+    // this listener would double-fire the navigation.
+    if (isTauri()) {
+      window.addEventListener("mouseup", handleMouseUp);
+    }
     return () => {
       window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("mouseup", handleMouseUp);
+    };
+  }, []);
+
+  // macOS: WKWebView never delivers X1/X2 button events or horizontal
+  // swipe gestures to the DOM, so the native layer catches them
+  // (`mouse_nav.rs`) and forwards them as a Tauri event. On Windows/Linux
+  // the DOM `mouseup` listener above handles the buttons, and the native
+  // side emits nothing, so the paths never double-fire.
+  React.useEffect(() => {
+    if (!isTauri()) {
+      return;
+    }
+
+    const unlistenPromise = listen<string>("mouse-nav", (event) => {
+      handleMouseNav(event.payload);
+    });
+
+    return () => {
+      void unlistenPromise.then((unlisten) => unlisten());
     };
   }, []);
 
