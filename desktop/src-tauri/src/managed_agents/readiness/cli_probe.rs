@@ -1,6 +1,12 @@
+use std::io::{Read, Seek};
 use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use crate::managed_agents::runtime::build_augmented_path;
+
+const LOGIN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_PROBE_STDERR_BYTES: u64 = 16 * 1024;
 
 /// Build the augmented PATH for CLI probes and other native child processes
 /// (auth commands, `buzz-acp models` discovery), including nvm's default
@@ -26,6 +32,8 @@ pub(crate) fn augmented_path() -> Option<String> {
 pub(crate) enum ProbeOutcome {
     /// The CLI reported a successful login (exit 0).
     LoggedIn,
+    /// Buzz could not determine auth state because the probe failed operationally.
+    Unknown,
     /// The CLI exited non-zero without a config-parse signal — treat as
     /// "not authenticated."
     LoggedOut,
@@ -56,27 +64,82 @@ const CONFIG_PARSE_SIGNALS: &[&str] = &["error loading configuration", "unknown 
 pub(crate) fn login_probe(
     binary_path: &Path,
     probe_args: &[&str],
+    usable_exit_codes: &[i32],
     augmented_path: Option<&str>,
 ) -> ProbeOutcome {
+    login_probe_with_timeout(
+        binary_path,
+        probe_args,
+        usable_exit_codes,
+        augmented_path,
+        LOGIN_PROBE_TIMEOUT,
+    )
+}
+
+fn login_probe_with_timeout(
+    binary_path: &Path,
+    probe_args: &[&str],
+    usable_exit_codes: &[i32],
+    augmented_path: Option<&str>,
+    timeout: Duration,
+) -> ProbeOutcome {
+    let Ok(mut stderr_file) = tempfile::tempfile() else {
+        return ProbeOutcome::Unknown;
+    };
+    let Ok(child_stderr) = stderr_file.try_clone() else {
+        return ProbeOutcome::Unknown;
+    };
     let mut command = std::process::Command::new(binary_path);
-    command.args(&probe_args[1..]);
+    command
+        .args(&probe_args[1..])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(child_stderr));
     if let Some(path) = augmented_path {
         command.env("PATH", path);
     }
     crate::util::configure_no_window(&mut command);
 
-    match command.output() {
-        Ok(o) if o.status.success() => ProbeOutcome::LoggedIn,
-        Ok(o) => classify_probe_output(&o.stderr, false),
-        Err(_) => ProbeOutcome::LoggedOut,
+    let Ok(mut child) = command.spawn() else {
+        return ProbeOutcome::Unknown;
+    };
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Ok(None) | Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return ProbeOutcome::Unknown;
+            }
+        }
+    };
+    if status.code().is_none() {
+        return ProbeOutcome::Unknown;
     }
+    if stderr_file.rewind().is_err() {
+        return ProbeOutcome::Unknown;
+    }
+    let mut stderr = Vec::new();
+    if (&mut stderr_file)
+        .take(MAX_PROBE_STDERR_BYTES)
+        .read_to_end(&mut stderr)
+        .is_err()
+    {
+        return ProbeOutcome::Unknown;
+    }
+    let usable = status
+        .code()
+        .is_some_and(|code| usable_exit_codes.contains(&code));
+    classify_probe_output(&stderr, usable)
 }
 
 /// Classify collected probe output into a `ProbeOutcome`.
 ///
-/// Shared between `login_probe` (which has the full `Output`) and the
-/// process-level timeout path in `probe_auth_status` (which drains stderr
-/// on a background thread and collects it separately).
+/// Shared by the bounded native probe and ACP authentication status handling.
 pub(crate) fn classify_probe_output(stderr_bytes: &[u8], exit_success: bool) -> ProbeOutcome {
     if exit_success {
         return ProbeOutcome::LoggedIn;
@@ -153,6 +216,7 @@ mod tests {
             super::login_probe(
                 &script_path,
                 &["fake-codex", "login", "status"],
+                &[0],
                 Some(&augmented_path),
             ),
             ProbeOutcome::LoggedIn,
@@ -186,6 +250,7 @@ mod tests {
         let outcome = super::login_probe(
             &script_path,
             &["fake-codex-bad-config", "login", "status"],
+            &[0],
             None,
         );
         assert!(
@@ -224,12 +289,58 @@ mod tests {
         let outcome = super::login_probe(
             &script_path,
             &["fake-codex-logged-out", "login", "status"],
+            &[0],
             None,
         );
         assert_eq!(
             outcome,
             ProbeOutcome::LoggedOut,
             "non-config stderr should produce LoggedOut"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_probe_accepts_runtime_declared_usable_exit_code() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let script_path = temp.path().join("expiring-auth");
+        fs::write(&script_path, "#!/bin/sh\nexit 2\n").expect("write script");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+
+        assert_eq!(
+            super::login_probe(&script_path, &["expiring-auth"], &[0, 2], None),
+            ProbeOutcome::LoggedIn
+        );
+        assert_eq!(
+            super::login_probe(&script_path, &["expiring-auth"], &[0], None),
+            ProbeOutcome::LoggedOut
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn login_probe_times_out() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::Duration;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let script_path = temp.path().join("hung-auth");
+        fs::write(&script_path, "#!/bin/sh\nwhile :; do :; done\n").expect("write script");
+        fs::set_permissions(&script_path, fs::Permissions::from_mode(0o755)).expect("chmod script");
+
+        assert_eq!(
+            super::login_probe_with_timeout(
+                &script_path,
+                &["hung-auth"],
+                &[0],
+                None,
+                Duration::from_millis(10),
+            ),
+            ProbeOutcome::Unknown
         );
     }
 

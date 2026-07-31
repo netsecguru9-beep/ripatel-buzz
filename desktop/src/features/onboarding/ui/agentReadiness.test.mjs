@@ -52,6 +52,40 @@ test("resolveAgentReadiness_cli_returns_ready_when_preferred_cli_runtime_is_logg
   });
 });
 
+test("resolveAgentReadiness_cli_returns_ready_for_authenticated_openclaw", () => {
+  const runtimes = [makeRuntime({ id: "openclaw", label: "OpenClaw" })];
+  const result = resolveAgentReadiness(
+    runtimes,
+    makeConfig({ preferred_runtime: "openclaw" }),
+    "preferred",
+  );
+  assert.deepEqual(result, {
+    ready: true,
+    reason: "cli",
+    runtimeLabel: "OpenClaw",
+  });
+});
+
+test("resolveAgentReadiness_cli_allows_openclaw_with_unknown_auth", () => {
+  const runtimes = [
+    makeRuntime({
+      id: "openclaw",
+      label: "OpenClaw",
+      authStatus: { status: "unknown" },
+    }),
+  ];
+  const result = resolveAgentReadiness(
+    runtimes,
+    makeConfig({ preferred_runtime: "openclaw" }),
+    "preferred",
+  );
+  assert.deepEqual(result, {
+    ready: true,
+    reason: "cli",
+    runtimeLabel: "OpenClaw",
+  });
+});
+
 test("resolveAgentReadiness_uses_only_the_preferred_runtime", () => {
   const runtimes = [
     makeRuntime({ id: "claude", label: "Claude" }),
@@ -87,7 +121,7 @@ test("resolveAgentReadiness_goose_requires_provider_and_model", () => {
 });
 
 test("resolveAgentReadiness_cli_not_ready_for_unknown_auth_status", () => {
-  // unknown means auth state hasn't been determined yet — conservative.
+  // Provider-configured runtimes still require a determined provider setup.
   const runtimes = [
     makeRuntime({
       id: "goose",

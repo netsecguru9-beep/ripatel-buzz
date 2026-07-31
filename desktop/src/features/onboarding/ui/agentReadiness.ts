@@ -9,10 +9,25 @@ export type AgentReadinessResult =
   | { ready: true; reason: "buzz-agent" }
   | { ready: false };
 
+const EXTERNALLY_CONFIGURED_RUNTIME_IDS = new Set([
+  "claude",
+  "codex",
+  "openclaw",
+]);
+
+function hasUsableExternalAuth(runtime: AcpRuntimeCatalogEntry): boolean {
+  return (
+    runtime.authStatus.status === "logged_in" ||
+    runtime.authStatus.status === "not_applicable" ||
+    (EXTERNALLY_CONFIGURED_RUNTIME_IDS.has(runtime.id) &&
+      runtime.authStatus.status === "unknown")
+  );
+}
+
 /**
  * Determine whether the user has a working agent path configured.
  *
- * CLI path: the preferred Claude or Codex runtime is available and logged in.
+ * CLI path: the preferred externally configured runtime is available and ready.
  * Provider path: the preferred Buzz Agent or Goose runtime has provider and
  * model set, plus all required credential env vars for that provider.
  *
@@ -28,8 +43,7 @@ export function resolveAgentReadiness(
       if (runtime.id === "buzz-agent") continue;
       if (
         runtime.availability === "available" &&
-        (runtime.authStatus.status === "logged_in" ||
-          runtime.authStatus.status === "not_applicable")
+        hasUsableExternalAuth(runtime)
       ) {
         return { ready: true, reason: "cli", runtimeLabel: runtime.label };
       }
@@ -47,9 +61,8 @@ export function resolveAgentReadiness(
   }
 
   if (
-    (preferredRuntime.id === "claude" || preferredRuntime.id === "codex") &&
-    (preferredRuntime.authStatus.status === "logged_in" ||
-      preferredRuntime.authStatus.status === "not_applicable")
+    EXTERNALLY_CONFIGURED_RUNTIME_IDS.has(preferredRuntime.id) &&
+    hasUsableExternalAuth(preferredRuntime)
   ) {
     return {
       ready: true,
