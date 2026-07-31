@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Breaking:** `/api/admin/v1` now requires explicit authentication when
+  `BUZZ_ADMIN_HOST` is set. Choose one mode:
+  - **Token mode:** set `BUZZ_ADMIN_TOKEN` (exactly 64 hex characters,
+    `openssl rand -hex 32`); startup fails closed without it. Every request
+    requires `Authorization: Bearer`. Unauthenticated requests get a uniform
+    `401` with `WWW-Authenticate: Bearer` before any database or media access.
+  - **Network-layer mode:** set `BUZZ_ADMIN_INSECURE_NO_AUTH=true` (exact value
+    only). Use only when the admin API is already protected at the network layer
+    (VPN, firewall, private ingress). The relay logs a `WARN` on every startup.
+  - Both set at the same time, or neither, is a startup error.
+  `Host`/`Origin` checks are demoted to defense-in-depth in both modes.
+
 ## relay-v0.2.0
 
 - feat: relay invite links (mint + claim + landing page + deep link) ([#1668](https://github.com/block/buzz/pull/1668)) ([`2e529aab7`](https://github.com/block/buzz/commit/2e529aab759a18c1bb81e447f3696fe99db53a27))
