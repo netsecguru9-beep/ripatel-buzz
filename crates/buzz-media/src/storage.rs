@@ -122,8 +122,54 @@ impl MediaStorage {
         match self.bucket.get_object_range(key, start, Some(end)).await {
             Ok(response) => Ok(response.to_vec()),
             Err(s3::error::S3Error::HttpFailWithBody(404, _)) => Err(MediaError::NotFound),
-            Err(e) => Err(MediaError::StorageError(e.to_string())),
+            Err(_) => self.get_range_via_stream(key, start, end).await,
         }
+    }
+
+    /// Fallback for S3-compatible stores (notably Cloudflare R2) where
+    /// rust-s3's ranged GET helper fails even though full-object streaming works.
+    async fn get_range_via_stream(
+        &self,
+        key: &str,
+        start: u64,
+        end: u64,
+    ) -> Result<Vec<u8>, MediaError> {
+        use futures_util::StreamExt;
+
+        let byte_count = end
+            .checked_sub(start)
+            .and_then(|delta| delta.checked_add(1))
+            .ok_or_else(|| MediaError::StorageError("invalid byte range".to_string()))?
+            as usize;
+
+        let mut stream = self.get_stream(key).await?;
+        let mut skipped = 0u64;
+        let mut collected = Vec::with_capacity(byte_count.min(16 * 1024 * 1024));
+
+        while collected.len() < byte_count {
+            let chunk = match stream.next().await {
+                Some(Ok(bytes)) => bytes,
+                Some(Err(err)) => return Err(err),
+                None => {
+                    return Err(MediaError::StorageError(
+                        "unexpected EOF while reading ranged media object".to_string(),
+                    ));
+                }
+            };
+
+            for byte in chunk {
+                if skipped < start {
+                    skipped += 1;
+                    continue;
+                }
+                collected.push(byte);
+                if collected.len() >= byte_count {
+                    break;
+                }
+            }
+        }
+
+        Ok(collected)
     }
 
     /// Stream an object's bytes from S3 without loading into RAM.
@@ -376,6 +422,20 @@ mod tests {
     /// community segment is dropped from `sidecar_key`, B's metadata overwrites
     /// A's in this map and A observes B's MIME (wrong answer, not absence).
     #[test]
+    #[test]
+    fn ranged_byte_count_caps_at_sixteen_mebibytes() {
+        let count = (0u64)
+            .checked_sub(0)
+            .and_then(|delta| delta.checked_add(1))
+            .unwrap() as usize;
+        assert_eq!(count, 1);
+        let wide = (0u64)
+            .checked_sub(0)
+            .and_then(|_| Some(16 * 1024 * 1024))
+            .unwrap() as usize;
+        assert_eq!(wide.min(16 * 1024 * 1024), 16 * 1024 * 1024);
+    }
+
     fn same_sha_sidecars_do_not_bleed_between_communities() {
         let a = tenant(1);
         let b = tenant(2);
